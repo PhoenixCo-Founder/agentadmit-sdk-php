@@ -109,6 +109,13 @@ class CallerConsent
 
     public function handle(Request $request, Closure $next, ?string $scope = null, ?string $summaryKey = null): Response
     {
+        // SDK 1.16: this middleware decides for every caller class, so it
+        // starts from a request that holds nothing of an earlier decision:
+        // cleared before classifyCaller() runs the app's classify_non_agent.
+        $this->clearAgentVerificationAttributes($request);
+        $request->attributes->remove('agentadmit.consent');
+        $request->attributes->remove('agentadmit.caller_class');
+
         $callerClass = $this->classifyCaller($request);
         $request->attributes->set('agentadmit.caller_class', $callerClass);
 
@@ -156,7 +163,8 @@ class CallerConsent
         try {
             // SDK 1.11 confirm-each-time: attestation header always, digest
             // and summary when a summary hook is configured for this route.
-            [$requestDigest, $actionSummary] = $this->confirmEachTimeFields($request, $summaryKey);
+            // SDK 1.16: the action money option and the body limit.
+            [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey, $scope);
 
             // Declare the exact exercised scope in the same hosted round trip.
             // consent_first guarantees a denied caller class cannot learn
@@ -169,7 +177,8 @@ class CallerConsent
                 true,
                 $this->actionAttestationId($request),
                 $requestDigest,
-                $actionSummary
+                $actionSummary,
+                $actionMoney
             );
         } catch (VerificationDeniedException $e) {
             // SDK 1.10: the hosted service refused this otherwise-active call
@@ -179,6 +188,12 @@ class CallerConsent
 
             return response()->json($e->getDenialBody(), 403);
         } catch (AgentAdmitException $e) {
+            // SDK 1.16: the app's own action fields or the request body.
+            $actionError = $this->actionErrorResponse($request, $e);
+            if ($actionError !== null) {
+                return $actionError;
+            }
+
             Log::error('AgentAdmit CallerConsent verify error: ' . $e->getMessage());
             $is401 = $e->getStatusCode() === 401;
 

@@ -16,6 +16,46 @@ use Symfony\Component\HttpFoundation\Response;
  */
 trait ReportsOutcome
 {
+    /**
+     * SDK 1.16: every request attribute an agent verification can write.
+     * `agentadmit.consent` and `agentadmit.caller_class` are not in it: only
+     * the CallerConsent middleware writes them, and it clears them itself.
+     *
+     * @return string[]
+     */
+    protected static function agentVerificationAttributes(): array
+    {
+        return [
+            'agentadmit.auth_type',
+            'agentadmit.user_id',
+            'agentadmit.scopes',
+            'agentadmit.connection_id',
+            'agentadmit.agent_label',
+            'agentadmit.audit_row_id',
+            'agentadmit.consumed_receipt',
+            'agentadmit.action_confirmation',
+            'agentadmit.designated_agent',
+            'agentadmit.agent_reported',
+            'agentadmit.action_money_error',
+        ];
+    }
+
+    /**
+     * SDK 1.16: remove what an earlier agent verification left on this
+     * request. Every pass that verifies calls it first, before any app hook
+     * runs, so neither a hook nor a refusal of this pass can read the audit
+     * row, the consumed confirmation or the identity of an earlier pass (a
+     * second AgentAdmit middleware on the route, or the same Request object
+     * dispatched again). A pass without an agent token calls it when the
+     * request still says `auth_type` agent.
+     */
+    protected function clearAgentVerificationAttributes(Request $request): void
+    {
+        foreach (self::agentVerificationAttributes() as $name) {
+            $request->attributes->remove($name);
+        }
+    }
+
     protected function attachAgentAdmitAttributes(Request $request, IntrospectionResult $result): void
     {
         $request->attributes->set('agentadmit.auth_type', 'agent');

@@ -56,7 +56,9 @@ class ConfirmationRequiredException extends VerificationDeniedException
      * enrollment_required?, expires_at, scope, method, endpoint, request_digest,
      * summary}. The last four are nullable strings; the four identity fields are
      * always strings; enrollment_required (1.15) is present only when the hosted
-     * service stated it as a boolean.
+     * service stated it as a boolean. Since 1.16 `amount`, `currency` and
+     * `payee` follow as strings when the action has them: what the hosted
+     * page shows the person and what their passkey signs.
      */
     public function getConfirmation(): array
     {
@@ -138,6 +140,6 @@ class ConfirmationRequiredException extends VerificationDeniedException
             'endpoint'           => $nullable($raw['endpoint'] ?? null),
             'request_digest'     => $nullable($raw['request_digest'] ?? null),
             'summary'            => $nullable($raw['summary'] ?? null),
-        ];
+        ] + ConfirmationDeclinedException::moneyMembers($raw);
     }
 }

@@ -36,6 +36,24 @@ return [
         //   Route::middleware('agentadmit.scope:write:payments,pay')
         //   'summaries' => ['pay' => fn ($request) => 'Pay ' . $request->input('trainer')],
         'summaries' => [],
+
+        // 1.16: the amount, currency and payee of an action that moves money,
+        // shown on the hosted confirmation page in a block of their own and
+        // part of what the person's passkey signs. Each option is
+        // callable(Illuminate\Http\Request): ?array and returns
+        //   ['amount' => '50.00', 'currency' => 'USD', 'payee' => 'Alex Rivera']
+        // (payee optional), or null for an action without money. The strings
+        // are sent exactly as given. `money` is keyed like `summaries` (the
+        // middleware's second parameter); `action_money` is the app-wide
+        // default. An option that throws or returns anything else stops the
+        // call with HTTP 500: money is never left out silently.
+        'action_money' => null,
+        'money' => [],
+
+        // 1.16: the largest request body, in bytes, an AgentAdmit gate reads
+        // on a route that has a summary hook or a money option (it digests
+        // the body before the agent's token is checked). Null = 10 MiB.
+        'max_body_bytes' => null,
     ],
 
     // Optional post-handler outcome reporting. When enabled, the Laravel

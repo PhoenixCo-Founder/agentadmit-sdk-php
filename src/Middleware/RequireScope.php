@@ -46,6 +46,8 @@ class RequireScope
         $prefix = config('agentadmit.token_prefix_access', 'ag_at_');
 
         if (!$token || !str_starts_with($token, $prefix)) {
+            $this->clearAgentVerificationAttributes($request);
+
             return response()->json([
                 'error' => 'invalid_token',
                 'error_description' => 'AgentAdmit token required',
@@ -60,7 +62,11 @@ class RequireScope
             // SDK 1.11 confirm-each-time: the agent's attestation header is
             // always forwarded; the body digest and the app's action summary
             // ride along when a summary hook is configured for this route.
-            [$requestDigest, $actionSummary] = $this->confirmEachTimeFields($request, $summaryKey);
+            // SDK 1.16: the action money option, the body limit that comes
+            // with a summary hook or a money option, and nothing left on the
+            // request from an earlier verification.
+            $this->clearAgentVerificationAttributes($request);
+            [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey, $scope);
 
             $result = $this->client->verify(
                 $token,
@@ -70,7 +76,8 @@ class RequireScope
                 false,
                 $this->actionAttestationId($request),
                 $requestDigest,
-                $actionSummary
+                $actionSummary,
+                $actionMoney
             );
 
             if (!$result->hasScope($scope)) {
@@ -95,6 +102,13 @@ class RequireScope
 
             return response()->json($e->getDenialBody(), 403);
         } catch (AgentAdmitException $e) {
+            // SDK 1.16: the app's own action fields or the request body, not
+            // the agent's token: its own status, code and fixed sentence.
+            $actionError = $this->actionErrorResponse($request, $e);
+            if ($actionError !== null) {
+                return $actionError;
+            }
+
             // M8: Log internal detail server-side; return a generic message to the caller
             // to avoid leaking verify URLs, cURL errors, or other internal information.
             Log::error('AgentAdmit RequireScope error: ' . $e->getMessage());

@@ -37,6 +37,9 @@ class RequirePresence
         $token = $request->bearerToken();
         $prefix = config('agentadmit.token_prefix_access', 'ag_at_');
 
+        // SDK 1.16: nothing of an earlier verification stays on the request.
+        $this->clearAgentVerificationAttributes($request);
+
         if (!$token || !str_starts_with($token, $prefix)) {
             return response()->json([
                 'error' => 'invalid_token',

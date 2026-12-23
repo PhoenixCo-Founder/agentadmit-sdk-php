@@ -62,6 +62,15 @@ class IntrospectionClient
     public const MAX_SUMMARY_LENGTH = 200;
 
     /**
+     * SDK 1.16: the largest request body (bytes) a middleware reads on a route
+     * with an action summary or an action money option, unless
+     * `agentadmit.confirm_each_time.max_body_bytes` sets another. 10 MiB: the
+     * number the Go and Java SDKs use, which is the cap Go's net/http puts on
+     * a URL-encoded form body (net/http/request.go, parsePostForm).
+     */
+    public const DEFAULT_MAX_ACTION_BODY_BYTES = 10485760;
+
+    /**
      * Request header an agent sets on its retry after the human confirmed.
      * Read case-insensitively from the inbound request; the SDK forwards it
      * as action_attestation_id on the verify call.
@@ -191,7 +200,22 @@ class IntrospectionClient
      * @param string|null $actionAttestationId Attestation id from the agent's retry header
      * @param string|null $requestDigest       sha256: digest of the raw request body
      * @param string|null $actionSummary       Plain-language description of this action
+     *
+     * SDK 1.16: $actionMoney is the amount, currency and payee of an action
+     * that moves money: an {@see ActionMoney}, or an array with `amount` and
+     * `currency` as non-empty strings and an optional `payee` string. Sent as
+     * action_amount, action_currency and action_payee exactly as given (not
+     * trimmed or capped); null sends none. A value in any other shape or of
+     * any other type throws {@see ActionMoneyOptionException} before any
+     * request is made (the parameter is declared mixed so that this one typed
+     * error covers every unusable value, false and numbers included).
+     *
+     * @param ActionMoney|array|null $actionMoney Amount, currency and payee of this action
      * @return IntrospectionResult
+     * @throws ActionMoneyOptionException   When $actionMoney is not usable (nothing is sent)
+     * @throws ActionFieldsRejectedException When the hosted service refuses the
+     *                                       form of an action field (HTTP 400
+     *                                       invalid_request + invalid_fields)
      * @throws VerificationDeniedException When the hosted service refuses an
      *                                     otherwise-active call (active: true
      *                                     with a string error field); the
@@ -209,13 +233,18 @@ class IntrospectionClient
         bool $consentFirst = false,
         ?string $actionAttestationId = null,
         ?string $requestDigest = null,
-        ?string $actionSummary = null
+        ?string $actionSummary = null,
+        mixed $actionMoney = null
     ): IntrospectionResult {
         $prefix = $this->config['token_prefix_access'] ?? 'ag_at_';
 
         if (!str_starts_with($token, $prefix)) {
             throw new AgentAdmitException('Not an AgentAdmit access token', 401);
         }
+
+        // SDK 1.16: read once, before any request. The same immutable value
+        // goes out on every rate-limit retry.
+        $money = ActionMoney::from($actionMoney);
 
         $maxRetries = (int) ($this->config['max_retries'] ?? 3);
         $verifyUrl  = $this->config['verify_url'] ?? self::DEFAULT_VERIFY_URL;
@@ -231,6 +260,9 @@ class IntrospectionClient
             $requestDigest,
             $actionSummary
         );
+        if ($money !== null) {
+            $body += $money->toVerifyFields();
+        }
 
         for ($attempt = 0; $attempt <= $maxRetries; $attempt++) {
             try {
@@ -298,9 +330,21 @@ class IntrospectionClient
                 if ($status === 401) {
                     $data = $response->json();
                     throw new AgentAdmitException(
-                        $data['error_description'] ?? 'Token validation failed',
+                        is_array($data) && is_string($data['error_description'] ?? null)
+                            ? $data['error_description']
+                            : 'Token validation failed',
                         401
                     );
+                }
+
+                // SDK 1.16: a 400 that names only action fields is the app's
+                // own value in a form the hosted service does not accept, not
+                // a service failure and not the agent's token.
+                if ($status === 400) {
+                    $rejected = ActionFieldsRejectedException::fromResponseBody($response->json());
+                    if ($rejected !== null) {
+                        throw $rejected;
+                    }
                 }
 
                 // M5: Treat any non-2xx response as a service error.
@@ -315,8 +359,10 @@ class IntrospectionClient
 
                 // M5: Require active to be strictly the boolean true (RFC 7662).
                 // Any other value — false, 1, "true", null, missing — means invalid.
-                if (($data['active'] ?? null) !== true) {
-                    $reason = $data['error'] ?? self::ERROR_INVALID_TOKEN;
+                if (!is_array($data) || ($data['active'] ?? null) !== true) {
+                    $reason = is_array($data) && is_string($data['error'] ?? null)
+                        ? $data['error']
+                        : self::ERROR_INVALID_TOKEN;
                     throw new AgentAdmitException('Token is not active: ' . $reason, 401, $reason);
                 }
 
