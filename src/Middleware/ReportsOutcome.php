@@ -2,6 +2,7 @@
 
 namespace AgentAdmit\Middleware;
 
+use AgentAdmit\ConsentClient;
 use AgentAdmit\IntrospectionClient;
 use AgentAdmit\IntrospectionResult;
 use Illuminate\Http\Request;
@@ -46,13 +47,38 @@ trait ReportsOutcome
      * runs, so neither a hook nor a refusal of this pass can read the audit
      * row, the consumed confirmation or the identity of an earlier pass (a
      * second AgentAdmit middleware on the route, or the same Request object
-     * dispatched again). A pass without an agent token calls it when the
-     * request still says `auth_type` agent.
+     * dispatched again). A pass without an agent token uses
+     * {@see clearAgentStateForTokenlessPass()}.
      */
     protected function clearAgentVerificationAttributes(Request $request): void
     {
         foreach (self::agentVerificationAttributes() as $name) {
             $request->attributes->remove($name);
+        }
+    }
+
+    /**
+     * SDK 1.16: for a pass that finds no agent token on the request. Nothing
+     * an agent call left may reach what runs next: every agent-only
+     * attribute goes (also the ones a refused pass left without an
+     * `auth_type`), `auth_type` goes when it says agent, and the caller class
+     * and consent verdict go when they are the external-agent ones. A
+     * human-session or in-app-AI decision the CallerConsent middleware made
+     * for this request stays.
+     */
+    protected function clearAgentStateForTokenlessPass(Request $request): void
+    {
+        foreach (self::agentVerificationAttributes() as $name) {
+            if ($name !== 'agentadmit.auth_type') {
+                $request->attributes->remove($name);
+            }
+        }
+        if ($request->attributes->get('agentadmit.auth_type') === 'agent') {
+            $request->attributes->remove('agentadmit.auth_type');
+        }
+        if ($request->attributes->get('agentadmit.caller_class') === ConsentClient::CALLER_CLASS_EXTERNAL_AGENT) {
+            $request->attributes->remove('agentadmit.caller_class');
+            $request->attributes->remove('agentadmit.consent');
         }
     }
 

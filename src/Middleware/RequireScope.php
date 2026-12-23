@@ -46,7 +46,7 @@ class RequireScope
         $prefix = config('agentadmit.token_prefix_access', 'ag_at_');
 
         if (!$token || !str_starts_with($token, $prefix)) {
-            $this->clearAgentVerificationAttributes($request);
+            $this->clearAgentStateForTokenlessPass($request);
 
             return response()->json([
                 'error' => 'invalid_token',
@@ -66,7 +66,7 @@ class RequireScope
             // with a summary hook or a money option, and nothing left on the
             // request from an earlier verification.
             $this->clearAgentVerificationAttributes($request);
-            [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey, $scope);
+            [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
             $result = $this->client->verify(
                 $token,

@@ -23,11 +23,21 @@ final class ActionMoney
     public readonly ?string $payee;
 
     /**
-     * @throws ActionMoneyOptionException When amount or currency is empty or
-     *                                    a value is not valid UTF-8.
+     * @param string      $amount   as the hosted service accepts it, e.g. "50.00"
+     * @param string      $currency capital ISO 4217 code, e.g. "USD"
+     * @param string|null $payee    or null when there is no payee
+     * @throws ActionMoneyOptionException When a value is not a string (payee:
+     *                                    a string or null), amount or currency
+     *                                    is empty, or a value is not valid UTF-8.
      */
-    public function __construct(string $amount, string $currency, ?string $payee = null)
+    public function __construct(mixed $amount, mixed $currency, mixed $payee = null)
     {
+        // Declared mixed on purpose: with string parameters, a caller file
+        // without strict_types would have PHP turn true into "1" or 50 into
+        // "50" before this check, and the promise is that nothing is converted.
+        if (!is_string($amount) || !is_string($currency) || ($payee !== null && !is_string($payee))) {
+            throw new ActionMoneyOptionException(ActionMoneyOptionException::REASON_UNUSABLE);
+        }
         if ($amount === '' || $currency === '') {
             throw new ActionMoneyOptionException(ActionMoneyOptionException::REASON_UNUSABLE);
         }

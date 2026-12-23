@@ -51,6 +51,15 @@ use Symfony\Component\HttpFoundation\Response;
 trait ConfirmsAction
 {
     /**
+     * SDK 1.16: the body bytes the limit read for a request, held only while
+     * confirmEachTimeFields() runs for it. Keyed by the request object, so
+     * two requests in flight on one middleware instance never share bytes.
+     *
+     * @var \WeakMap<Request, string>|null
+     */
+    private ?\WeakMap $boundedBodies = null;
+
+    /**
      * The agent's attestation id from the inbound request, or null. Always
      * forwarded, on every gate, summary hook or not.
      */
@@ -76,8 +85,12 @@ trait ConfirmsAction
         }
 
         // Laravel returns the raw body without consuming it, so the route
-        // handler still reads the same payload.
-        $digest = IntrospectionClient::requestDigestFor($request->getContent());
+        // handler still reads the same payload. Called from a gate (1.16),
+        // the bytes are the ones the body limit already read and checked.
+        $bounded = $this->boundedBodies !== null && isset($this->boundedBodies[$request])
+            ? $this->boundedBodies[$request]
+            : null;
+        $digest = IntrospectionClient::requestDigestFor($bounded ?? $request->getContent());
 
         $summary = null;
         try {
@@ -101,14 +114,15 @@ trait ConfirmsAction
      * copied or digested and before any app hook), then
      * {@see confirmEachTimeFields()} as before, then the money option.
      *
-     * Money needs the scope this call exercises, and a route with a money
-     * option sends the body digest even when it has no summary hook.
+     * A route with a money option sends the body digest even when it has no
+     * summary hook. Money needs the scope this call exercises: verify()
+     * itself refuses money on a call that names none, before any request.
      *
      * @return array{0: ?string, 1: ?string, 2: ?ActionMoney} [$requestDigest, $actionSummary, $actionMoney]
      * @throws ActionMoneyOptionException
      * @throws RequestBodyException
      */
-    protected function confirmEachTimeCall(Request $request, ?string $summaryKey = null, ?string $scope = null): array
+    protected function confirmEachTimeCall(Request $request, ?string $summaryKey = null): array
     {
         $moneyOption = $this->actionMoneyOption($summaryKey);
         $body = null;
@@ -116,7 +130,20 @@ trait ConfirmsAction
             $body = $this->boundedActionBody($request, $moneyOption !== null);
         }
 
-        [$digest, $summary] = $this->confirmEachTimeFields($request, $summaryKey);
+        // The default confirmEachTimeFields() digests these same bytes and
+        // does not read the request a second time; a subclass that overrides
+        // it still decides digest and summary itself.
+        if ($body !== null) {
+            $this->boundedBodies ??= new \WeakMap();
+            $this->boundedBodies[$request] = $body;
+        }
+        try {
+            [$digest, $summary] = $this->confirmEachTimeFields($request, $summaryKey);
+        } finally {
+            if ($this->boundedBodies !== null) {
+                unset($this->boundedBodies[$request]);
+            }
+        }
 
         $money = null;
         if ($moneyOption !== null) {
@@ -127,9 +154,6 @@ trait ConfirmsAction
                 $digest = IntrospectionClient::requestDigestFor($body);
             }
             $money = $this->readActionMoney($moneyOption, $request);
-            if ($money !== null && (!is_string($scope) || $scope === '')) {
-                throw new ActionMoneyOptionException(ActionMoneyOptionException::REASON_NO_SCOPE);
-            }
         }
 
         return [$digest, $summary, $money];
@@ -140,8 +164,12 @@ trait ConfirmsAction
      * Content-Length over the limit is refused unread; otherwise at most the
      * limit plus one byte is read from the body stream, which is enough to
      * tell a longer body. PHP has received the body before any middleware
-     * runs, so the limit bounds what this SDK copies into memory and hashes
-     * before the token is checked, not what the web server accepted.
+     * runs, so the limit bounds what this SDK hashes and hands to app hooks
+     * before the token is checked, not what the web server accepted. It is
+     * not a bound on memory: when the framework already holds the body as a
+     * string (Laravel parses a JSON body at capture), Symfony's
+     * getContent(true) writes that whole string to a php://temp stream before
+     * the bounded read, and only the declared-length check comes before that.
      *
      * A declared length is not compared with the bytes read: a server that
      * decompresses request bodies hands PHP more bytes than were declared.

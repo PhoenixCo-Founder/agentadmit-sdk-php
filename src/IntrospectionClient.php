@@ -205,7 +205,8 @@ class IntrospectionClient
      * that moves money: an {@see ActionMoney}, or an array with `amount` and
      * `currency` as non-empty strings and an optional `payee` string. Sent as
      * action_amount, action_currency and action_payee exactly as given (not
-     * trimmed or capped); null sends none. A value in any other shape or of
+     * trimmed or capped); null sends none. Money needs $scopeUsed: with a
+     * null, empty or blank scope the call throws before any request. A value in any other shape or of
      * any other type throws {@see ActionMoneyOptionException} before any
      * request is made (the parameter is declared mixed so that this one typed
      * error covers every unusable value, false and numbers included).
@@ -245,6 +246,11 @@ class IntrospectionClient
         // SDK 1.16: read once, before any request. The same immutable value
         // goes out on every rate-limit retry.
         $money = ActionMoney::from($actionMoney);
+        if ($money !== null && ($scopeUsed === null || trim($scopeUsed) === '')) {
+            // Money is shown and signed for one confirm-each-time scope: a
+            // call that names none is refused here, for direct callers too.
+            throw new ActionMoneyOptionException(ActionMoneyOptionException::REASON_NO_SCOPE);
+        }
 
         $maxRetries = (int) ($this->config['max_retries'] ?? 3);
         $verifyUrl  = $this->config['verify_url'] ?? self::DEFAULT_VERIFY_URL;

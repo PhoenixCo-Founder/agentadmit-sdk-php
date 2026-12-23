@@ -350,18 +350,36 @@ Notes:
 When a confirm-each-time call moves money, give the SDK the amount, its currency and the payee with a money option, next to the summary hook. The SDK sends them as `action_amount`, `action_currency` and `action_payee` on the verify call. The hosted page shows them in a block of their own above your summary, under the caption "Amount and payee as reported by {your app}.", and the amount, currency and payee the person approved are part of what their passkey signs. An option returns `null` for a call that is not a payment, and no money fields are sent for it.
 
 ```php
-// config/agentadmit.php
-'confirm_each_time' => [
-    'summaries' => [
-        'pay' => fn ($request) => 'Pay invoice ' . $request->input('invoice'),
-    ],
-    'money' => [
-        // Same key as the summary: the middleware's second parameter.
-        'pay' => fn ($request) => [
+// app/Payments/ConfirmHooks.php
+namespace App\Payments;
+
+use Illuminate\Http\Request;
+
+class ConfirmHooks
+{
+    public static function summary(Request $request): string
+    {
+        return 'Pay invoice ' . $request->input('invoice');
+    }
+
+    public static function money(Request $request): ?array
+    {
+        return [
             'amount'   => $request->input('amount_text'), // "50.00"
             'currency' => $request->input('currency'),    // "USD"
             'payee'    => $request->input('payee_name'),  // "Alex Rivera", or null
-        ],
+        ];
+    }
+}
+
+// config/agentadmit.php
+'confirm_each_time' => [
+    'summaries' => [
+        'pay' => [\App\Payments\ConfirmHooks::class, 'summary'],
+    ],
+    'money' => [
+        // Same key as the summary: the middleware's second parameter.
+        'pay' => [\App\Payments\ConfirmHooks::class, 'money'],
     ],
     'action_money' => null, // app-wide default option, or null for none
 ],
@@ -370,16 +388,18 @@ When a confirm-each-time call moves money, give the SDK the amount, its currency
 Route::middleware('agentadmit.scope:write:payments,pay')->post('/payments', ...);
 ```
 
+The hooks here are static method callables because `php artisan config:cache` writes the configuration out as PHP values, and a closure in a config file cannot be written that way. A closure works when the configuration is not cached, or when you set it at boot (`config(['agentadmit.confirm_each_time.money.pay' => fn ($request) => ...])` in a service provider).
+
 - Each value is a string in one accepted form, and the SDK sends it exactly as you give it: nothing is trimmed, re-cased, rounded or converted. The currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY, `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters. Leave `payee` out, or give `null`, when there is no payee. The App Owner Guide ("Amount, currency and payee") has the full rules.
 - A value in another form is refused by the hosted service with HTTP 400 `invalid_request` and an `invalid_fields` list. `IntrospectionClient::verify()` throws `ActionFieldsRejectedException` (`getInvalidFields()`, `getDescription()`), and every middleware answers the agent with HTTP 500 `server_error` naming the field: it is your app's value, not the agent's token.
 - Return `null` for an action without money. An option that throws, or that returns anything other than `null`, an `AgentAdmit\ActionMoney`, or an array with `amount` and `currency` as non-empty strings, an optional `payee` string and no other key, fails the call with `ActionMoneyOptionException` (HTTP 500 `server_error` from every middleware), and so does a value that is not valid UTF-8. The call is not sent. Unlike a summary, the money is not left out silently. The answer to the agent is a fixed sentence; what your function threw is on the exception's `getAppError()` and on the `agentadmit.action_money_error` request attribute.
 - A route with a money option also sends the `sha256:` digest of the raw request body, as a route with a summary hook does. The option is called once per call, and the same values go out on every rate-limit retry.
-- Money needs the scope the call exercises. `agentadmit.scope` and `agentadmit.scope_if_agent` take it as their first parameter; on `agentadmit.caller_consent` the scope parameter is optional, so give it on a route that sends money, or the call is refused with the same HTTP 500.
-- On a route with a summary hook or a money option the SDK reads the request body before the agent's token is checked (its digest goes on the verify call), so on a request that carries an AgentAdmit token it accepts a body of at most `confirm_each_time.max_body_bytes` (default 10 MiB). A larger body, by its `Content-Length` or by its bytes, is refused before the SDK copies or hashes it: HTTP 413 `request_too_large`, no hook is called and your handler does not run. PHP has received the body by then, so this bounds what the SDK does with it, not what your web server accepts. The limit is new in 1.16.0 and applies to summary-only routes too; set `max_body_bytes` higher for an app that takes larger bodies on such routes. A body stream that cannot be read is HTTP 400 `invalid_request` on a summary-only route and HTTP 500 `server_error` on a route with a money option.
+- Money needs the scope the call exercises (a direct `verify()` call with money and no scope throws before any request). `agentadmit.scope` and `agentadmit.scope_if_agent` take it as their first parameter; on `agentadmit.caller_consent` the scope parameter is optional, so give it on a route that sends money, or the call is refused with the same HTTP 500.
+- On a route with a summary hook or a money option the SDK reads the request body before the agent's token is checked (its digest goes on the verify call), so on a request that carries an AgentAdmit token it accepts a body of at most `confirm_each_time.max_body_bytes` (default 10 MiB). A larger body, by its `Content-Length` or by its bytes, is refused before the SDK hashes it or calls a hook: HTTP 413 `request_too_large`, and your handler does not run. PHP has received the body by then, and the framework may already hold it in memory, so this bounds what the SDK hashes and hands to your hooks, not memory use and not what your web server accepts. The limit is new in 1.16.0 and applies to summary-only routes too; set `max_body_bytes` higher for an app that takes larger bodies on such routes. A body stream that cannot be read is HTTP 400 `invalid_request` on a summary-only route and HTTP 500 `server_error` on a route with a money option.
 - Direct callers pass the money as the ninth argument of `verify()`, after `$actionSummary`: an `ActionMoney` or the same array. The same checks apply before any request.
 - On the retry, give the same three values: a retry whose values differ is refused with `attestation_status: "action_mismatch"`.
 - The `confirmation` and `declined` blocks carry `amount`, `currency` and `payee` as strings when the action has them, and are unchanged when it has none.
-- Since 1.16.0 each AgentAdmit middleware removes the agent attributes an earlier verification left on the request before it verifies, so `agentadmit.audit_row_id`, `agentadmit.action_confirmation` and the other agent attributes are those of the middleware that verified last, also after a refusal.
+- Since 1.16.0 each AgentAdmit middleware removes the agent attributes an earlier verification left on the request before it verifies, so `agentadmit.audit_row_id`, `agentadmit.action_confirmation` and the other agent attributes are those of the middleware that verified last, also after a refusal. A middleware that finds no agent token on the request removes what an agent call left on it.
 - **The amount is the one you report.** AgentAdmit does not see the request itself, and the fields decide nothing: whether a call needs a confirmation is still the mark on the scope, and AgentAdmit sets no limit on the amount. Build the values from the same payload you are about to charge.
 
 ### Confirm each time: when the user has no passkey yet

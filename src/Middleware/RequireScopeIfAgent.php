@@ -43,9 +43,7 @@ class RequireScopeIfAgent
         if (!$token || !str_starts_with($token, $prefix)) {
             // SDK 1.16: this request carries no agent token now, so nothing
             // an earlier agent verification left on it may reach the handler.
-            if ($request->attributes->get('agentadmit.auth_type') === 'agent') {
-                $this->clearAgentVerificationAttributes($request);
-            }
+            $this->clearAgentStateForTokenlessPass($request);
 
             return $next($request);
         }
@@ -62,7 +60,7 @@ class RequireScopeIfAgent
             // with a summary hook or a money option, and nothing left on the
             // request from an earlier verification.
             $this->clearAgentVerificationAttributes($request);
-            [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey, $scope);
+            [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
             $result = $this->client->verify(
                 $token,

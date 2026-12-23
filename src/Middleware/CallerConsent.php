@@ -164,7 +164,7 @@ class CallerConsent
             // SDK 1.11 confirm-each-time: attestation header always, digest
             // and summary when a summary hook is configured for this route.
             // SDK 1.16: the action money option and the body limit.
-            [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey, $scope);
+            [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
             // Declare the exact exercised scope in the same hosted round trip.
             // consent_first guarantees a denied caller class cannot learn

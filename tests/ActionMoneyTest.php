@@ -210,6 +210,65 @@ namespace AgentAdmit\Tests {
             $this->assertCount(0, Http::recorded());
         }
 
+        public function testMoneyWithoutAScopeFailsInTheClientBeforeAnyRequest(): void
+        {
+            Http::fake(['*' => Http::response($this->active(), 200)]);
+
+            foreach ([null, '', '   ', "\t\n"] as $scope) {
+                try {
+                    $this->client()->verify('ag_at_dummy', $scope, '/p', 'POST', false, null, null, null, ['amount' => '50.00', 'currency' => 'USD']);
+                    $this->fail('expected ActionMoneyOptionException');
+                } catch (ActionMoneyOptionException $e) {
+                    $this->assertSame('no_scope', $e->getReason());
+                    $this->assertSame(500, $e->getStatusCode());
+                }
+            }
+            $this->assertCount(0, Http::recorded());
+
+            // Without money a call that names no scope is what it was.
+            $this->client()->verify('ag_at_dummy', null, '/p', 'POST');
+            $this->assertCount(1, Http::recorded());
+        }
+
+        public static function convertedConstructorValues(): array
+        {
+            $stringable = new class {
+                public function __toString(): string { return '50.00'; }
+            };
+
+            return [
+                'true amount' => [true, 'JPY', null],
+                'int amount' => [50, 'USD', null],
+                'float amount' => [50.0, 'USD', null],
+                'stringable amount' => [$stringable, 'USD', null],
+                'null amount' => [null, 'USD', null],
+                'int currency' => ['50.00', 840, null],
+                'true currency' => ['50.00', true, null],
+                'int payee' => ['50.00', 'USD', 7],
+                'false payee' => ['50.00', 'USD', false],
+                'stringable payee' => ['50.00', 'USD', $stringable],
+            ];
+        }
+
+        /** This file declares no strict_types, so PHP would convert these for a string parameter. */
+        #[DataProvider('convertedConstructorValues')]
+        public function testTheObjectConvertsNothingEither(mixed $amount, mixed $currency, mixed $payee): void
+        {
+            Http::fake(['*' => Http::response($this->active(), 200)]);
+
+            try {
+                $money = new ActionMoney($amount, $currency, $payee);
+                $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, null, $money);
+                $this->fail('expected ActionMoneyOptionException');
+            } catch (ActionMoneyOptionException $e) {
+                $this->assertSame('unusable_value', $e->getReason());
+            }
+            $this->assertCount(0, Http::recorded());
+
+            $ok = new ActionMoney('50.00', 'USD', 'Alex Rivera');
+            $this->assertSame(['50.00', 'USD', 'Alex Rivera'], [$ok->amount, $ok->currency, $ok->payee]);
+        }
+
         public function testEveryRetrySendsTheSameBody(): void
         {
             Http::fake(['*' => Http::sequence()
@@ -476,7 +535,7 @@ namespace AgentAdmit\Tests {
             $gate = new class($this->client()) extends RequireScope {
                 public function call(Request $request): array
                 {
-                    return $this->confirmEachTimeCall($request, 'pay', 'write:payments');
+                    return $this->confirmEachTimeCall($request, 'pay');
                 }
             };
 
@@ -811,6 +870,90 @@ namespace AgentAdmit\Tests {
                 $this->agentAttributeNames($request)
             );
             $this->assertCount(0, Http::recorded());
+        }
+
+        public function testConsecutivePassesOnOneRequestWhenTheTokenIsGone(): void
+        {
+            $optional = new RequireScopeIfAgent($this->client());
+
+            // Pass 1: CallerConsent accepts an external agent. Pass 2: the same
+            // Request, now without the token, through the optional gate.
+            Http::fake(['*' => Http::response($this->active(['audit_row_id' => 'row_1']), 200)]);
+            $request = $this->agentRequest();
+            [$response, $ran] = $this->pass($this->gates()[2], $request, 'write:payments', null);
+            $this->assertTrue($ran);
+            $this->assertSame('external_agent', $request->attributes->get('agentadmit.caller_class'));
+            $this->assertSame(['granted' => true], $request->attributes->get('agentadmit.consent'));
+            $this->assertSame('row_1', $request->attributes->get('agentadmit.audit_row_id'));
+
+            $request->headers->remove('Authorization');
+            [$response, $ran] = $this->pass($optional, $request);
+            $this->assertTrue($ran);
+            $this->assertSame([], $this->agentAttributeNames($request));
+
+            // The same through the gates that answer 401 without a token.
+            foreach ([new RequireScope($this->client()), new RequirePresence($this->client())] as $gate) {
+                $request = $this->agentRequest();
+                $this->pass($this->gates()[2], $request, 'write:payments', null);
+                $request->headers->remove('Authorization');
+                [$response, $ran] = $this->pass($gate, $request);
+                $this->assertSame(401, $response->getStatusCode());
+                $this->assertSame([], $this->agentAttributeNames($request), get_class($gate));
+            }
+
+            // Pass 1 refused by a failing money option: it leaves its own error
+            // and no auth_type. Pass 2 without the token still removes it.
+            $this->config(['agentadmit.confirm_each_time.money.pay' => fn () => throw new \RuntimeException('x')]);
+            $request = $this->agentRequest();
+            [$response] = $this->pass(new RequireScope($this->client()), $request);
+            $this->assertSame(500, $response->getStatusCode());
+            $this->assertSame(['agentadmit.action_money_error'], $this->agentAttributeNames($request));
+            $request->headers->remove('Authorization');
+            [$response, $ran] = $this->pass($optional, $request);
+            $this->assertTrue($ran);
+            $this->assertSame([], $this->agentAttributeNames($request));
+
+            // Pass 1: CallerConsent decides a human session. Pass 2 keeps that decision.
+            $request = Request::create('/api/payments', 'POST');
+            [$response, $ran] = $this->pass($this->gates()[2], $request, null, null);
+            $this->assertTrue($ran);
+            [$response, $ran] = $this->pass($optional, $request);
+            $this->assertTrue($ran);
+            $this->assertSame('user', $request->attributes->get('agentadmit.auth_type'));
+            $this->assertSame('human_session', $request->attributes->get('agentadmit.caller_class'));
+        }
+
+        public function testTheDigestIsOfTheBytesTheLimitReadWithoutASecondRead(): void
+        {
+            $this->config(['agentadmit.confirm_each_time.summaries.pay' => fn () => 'Pay invoice 1042']);
+            Http::fake(['*' => Http::response($this->active(), 200)]);
+            $request = new class extends Request {
+                public int $reads = 0;
+                public function getContent(bool $asResource = false)
+                {
+                    if (++$this->reads > 1) {
+                        throw new \LogicException('second read');
+                    }
+
+                    return parent::getContent($asResource);
+                }
+            };
+
+            foreach ($this->gates() as $gate) {
+                Http::swap(new Factory());
+                Http::fake(['*' => Http::response($this->active(), 200)]);
+                $request->initialize([], [], [], [], [], ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/api/payments'], self::RAW);
+                $request->headers->set('Authorization', 'Bearer ag_at_dummy');
+                $request->reads = 0;
+
+                [$response, $ran] = $this->pass($gate, $request);
+
+                $this->assertTrue($ran, get_class($gate));
+                $this->assertSame(1, $request->reads);
+                $body = Http::recorded()[0][0]->data();
+                $this->assertSame('sha256:' . hash('sha256', self::RAW), $body['request_digest']);
+                $this->assertSame('Pay invoice 1042', $body['action_summary']);
+            }
         }
 
         public function testCallerConsentClearsBeforeTheAppClassifiesTheCaller(): void

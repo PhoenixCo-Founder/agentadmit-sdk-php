@@ -46,7 +46,9 @@ return [
         // are sent exactly as given. `money` is keyed like `summaries` (the
         // middleware's second parameter); `action_money` is the app-wide
         // default. An option that throws or returns anything else stops the
-        // call with HTTP 500: money is never left out silently.
+        // call with HTTP 500: money is never left out silently. With
+        // `php artisan config:cache`, use a callable that can be written out
+        // as a PHP value, such as [App\Payments\ConfirmHooks::class, 'money'].
         'action_money' => null,
         'money' => [],
 
