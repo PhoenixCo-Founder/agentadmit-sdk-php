@@ -165,32 +165,43 @@ class IntrospectionClient
     }
 
     /**
-     * SDK 1.16: the action summary as it is sent: trimmed, then cut to
+     * SDK 1.16: the action summary as it is sent: trimmed, cut to
      * {@see MAX_SUMMARY_LENGTH} in the hosted service's unit, between
      * characters (before 1.16 the cut was at 200 bytes and could split a
-     * character). Text that is not valid UTF-8 is cut at 200 bytes as before.
+     * character), and trimmed at the cut, so that capping a capped summary
+     * changes nothing. Text that is not valid UTF-8 up to the cut is cut at
+     * 200 bytes as before.
+     *
+     * Only the start of the text is looked at, one character at a time, and
+     * nothing is built per character: a summary of several megabytes costs
+     * no more than a short one.
      */
     public static function capSummary(string $summary): string
     {
         $summary = trim($summary);
-        if (strlen($summary) <= self::MAX_SUMMARY_LENGTH) {
+        $length = strlen($summary);
+        if ($length <= self::MAX_SUMMARY_LENGTH) {
             return $summary;
         }
-        if (preg_match_all('/./us', $summary, $characters) === false) {
-            return substr($summary, 0, self::MAX_SUMMARY_LENGTH);
-        }
 
-        $kept = '';
+        $end = 0;
         $units = 0;
-        foreach ($characters[0] as $character) {
-            $units += strlen($character) === 4 ? 2 : 1;
+        while ($end < $length) {
+            $lead = ord($summary[$end]);
+            $bytes = $lead < 0x80 ? 1 : ($lead >= 0xF0 ? 4 : ($lead >= 0xE0 ? 3 : 2));
+            $units += $bytes === 4 ? 2 : 1;
             if ($units > self::MAX_SUMMARY_LENGTH) {
                 break;
             }
-            $kept .= $character;
+            $end += $bytes;
         }
 
-        return $kept;
+        $kept = substr($summary, 0, $end);
+        if (preg_match('//u', $kept) !== 1) {
+            $kept = substr($summary, 0, self::MAX_SUMMARY_LENGTH);
+        }
+
+        return rtrim($kept);
     }
 
     /**

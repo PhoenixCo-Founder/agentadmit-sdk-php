@@ -161,6 +161,12 @@ class CallerConsent
      */
     private function handleExternalAgent(Request $request, Closure $next, ?string $scope, ?string $summaryKey = null): Response
     {
+        // SDK 1.16: the credential is read once, before any app hook. This
+        // value is what is verified and what the verdict is bound to,
+        // whatever a hook, an overridden verify() or a ledger client does to
+        // the request's Authorization header meanwhile.
+        $token = (string) $request->bearerToken();
+
         try {
             // SDK 1.11 confirm-each-time: attestation header always, digest
             // and summary when a summary hook is configured for this route.
@@ -172,7 +178,7 @@ class CallerConsent
             // scope state before this middleware returns its consent 403.
             $result = $this->verifyAction(
                 $this->introspection,
-                (string) $request->bearerToken(),
+                $token,
                 $scope,
                 $request,
                 true,
@@ -258,12 +264,9 @@ class CallerConsent
 
         $this->attachAgentAdmitAttributes($request, $result);
         $request->attributes->set('agentadmit.consent', $verdict);
-        // SDK 1.16: the verdict is for this credential. A later pass on this
-        // request keeps it only when it carries the same token.
-        $request->attributes->set(
-            self::consentBindingAttribute(),
-            self::consentBindingFor((string) $request->bearerToken())
-        );
+        // SDK 1.16: the verdict is for the credential that was verified. A
+        // later pass on this request keeps it only when it carries that token.
+        $request->attributes->set(self::consentBindingAttribute(), self::consentBindingFor($token));
 
         return $this->withOutcomeReport($request, $next, $this->introspection, $result);
     }

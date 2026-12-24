@@ -101,6 +101,7 @@ namespace AgentAdmit\Tests {
     class LegacyVerifyClient extends IntrospectionClient
     {
         public array $calls = [];
+        public ?\Closure $during = null;
 
         public function verify(
             string $token,
@@ -113,6 +114,9 @@ namespace AgentAdmit\Tests {
             ?string $actionSummary = null
         ): IntrospectionResult {
             $this->calls[] = func_get_args();
+            if ($this->during !== null) {
+                ($this->during)();
+            }
 
             return parent::verify(...func_get_args());
         }
@@ -1395,10 +1399,17 @@ namespace AgentAdmit\Tests {
                 'an emoji inside counts as two' => ["\u{1F600}" . $a, "\u{1F600}" . str_repeat('a', 198)],
                 'accents only' => [str_repeat('é', 201), str_repeat('é', 200)],
                 'short and trimmed' => ['  Pay invoice 1042  ', 'Pay invoice 1042'],
+                // Both entry points send the same words: the gate caps, then the client caps again.
+                'a space at the boundary' => [$a . ' next word', $a],
+                'not valid before the cut' => ["\xC3" . str_repeat('a', 300), "\xC3" . str_repeat('a', 199)],
             ];
 
             foreach ($cases as $name => [$given, $expected]) {
                 $this->assertSame($expected, IntrospectionClient::capSummary($given), $name);
+                $this->assertSame($expected, IntrospectionClient::capSummary(IntrospectionClient::capSummary($given)), $name);
+                if ($name === 'not valid before the cut') {
+                    continue; // the byte cut of 1.15; such text cannot be sent as JSON, as before
+                }
                 $this->assertSame(1, preg_match('//u', IntrospectionClient::capSummary($given)), $name);
 
                 // A direct caller.
@@ -1413,8 +1424,73 @@ namespace AgentAdmit\Tests {
                 $this->assertSame($expected, Http::recorded()[0][0]->data()['action_summary'], $name);
             }
 
-            // Text that is not valid UTF-8 keeps the byte cut of 1.15.
+            // Text that is not valid UTF-8 after the cut does not matter.
             $this->assertSame(str_repeat('a', 200), IntrospectionClient::capSummary(str_repeat('a', 250) . "\xC3"));
+        }
+
+        public function testASummaryOfSeveralMegabytesCostsNoMoreThanAShortOne(): void
+        {
+            foreach ([str_repeat('a', 9 * 1024 * 1024), str_repeat('é', 3 * 1024 * 1024)] as $big) {
+                memory_reset_peak_usage();
+                $before = memory_get_usage();
+
+                $cut = IntrospectionClient::capSummary($big);
+
+                // One copy of the text at most (none is made here); never a value per character.
+                $this->assertLessThan(strlen($big) + 1024 * 1024, memory_get_peak_usage() - $before);
+                $this->assertSame(200, strlen($cut) / ($big[0] === 'a' ? 1 : 2));
+            }
+        }
+
+        public function testTheVerdictIsBoundToTheCredentialThatWasVerified(): void
+        {
+            $replace = fn (Request $r) => $r->headers->set('Authorization', 'Bearer ag_at_replacement');
+
+            foreach (['a summary hook', 'an overridden verify()'] as $who) {
+                $client = new LegacyVerifyClient(['api_key' => 'aa_test_dummy']);
+                $request = $this->agentRequest();
+                $this->resetConfig($who === 'a summary hook' ? ['agentadmit.confirm_each_time.summaries.pay' => function (Request $r) use ($replace) {
+                    $replace($r);
+
+                    return 'Pay invoice 1042';
+                }] : []);
+                if ($who !== 'a summary hook') {
+                    $client->during = fn () => $replace($request);
+                }
+                $this->fakeVerify($this->active());
+
+                // The Authorization header is replaced while CallerConsent runs.
+                $gate = new CallerConsent($client, new ConsentClient(['api_key' => 'aa_test_dummy', 'app_id' => 'app_test']));
+                [, $ran] = $this->pass($gate, $request);
+
+                $this->assertTrue($ran, $who);
+                $this->assertSame('ag_at_dummy', $client->calls[0][0], $who);
+                $this->assertSame('ag_at_dummy', Http::recorded()[0][0]->data()['token'], $who);
+                $this->assertSame(hash('sha256', 'ag_at_dummy'), $request->attributes->get('agentadmit.consent_binding'), $who);
+
+                // The next gate reads the replacement: the verdict was not decided for it.
+                $this->resetConfig();
+                $this->fakeVerify($this->active(['user_id' => 'user_2']));
+                [, $ran] = $this->pass(new RequireScope($this->client()), $request);
+                $this->assertTrue($ran, $who);
+                $this->assertSame('ag_at_replacement', Http::recorded()[0][0]->data()['token']);
+                foreach (['agentadmit.consent', 'agentadmit.caller_class', 'agentadmit.consent_binding'] as $name) {
+                    $this->assertFalse($request->attributes->has($name), $who . ' ' . $name);
+                }
+            }
+        }
+
+        public function testAMultipartRequestWhoseRawBytesAreThereIsDigestedLikeAnyOther(): void
+        {
+            $this->resetConfig(['agentadmit.confirm_each_time.money.pay' => fn () => ['amount' => '50.00', 'currency' => 'USD']]);
+            $this->fakeVerify($this->active());
+            $request = Request::create('/api/payments', 'POST', [], [], [], ['CONTENT_TYPE' => 'multipart/form-data; boundary=x'], self::RAW);
+            $request->headers->set('Authorization', 'Bearer ag_at_dummy');
+
+            [, $ran] = $this->pass(new RequireScope($this->client()), $request);
+
+            $this->assertTrue($ran);
+            $this->assertSame('sha256:' . hash('sha256', self::RAW), Http::recorded()[0][0]->data()['request_digest']);
         }
     }
 }
