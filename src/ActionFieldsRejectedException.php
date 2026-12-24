@@ -34,11 +34,14 @@ class ActionFieldsRejectedException extends AgentAdmitException
     /** @param string[] $invalidFields */
     public function __construct(array $invalidFields, ?string $description = null)
     {
-        $message = 'The authorization service refused action field(s) ' . implode(', ', $invalidFields);
-        if ($description !== null && $description !== '') {
-            $message .= ': ' . $description;
-        }
-        parent::__construct($message, 500, self::ERROR_CODE);
+        // The message is what a middleware answers the agent with: the fixed
+        // words and the field names only. The hosted description is free
+        // text and stays on getDescription() for the app.
+        parent::__construct(
+            'The authorization service refused action field(s) ' . implode(', ', $invalidFields),
+            500,
+            self::ERROR_CODE
+        );
         $this->invalidFields = $invalidFields;
         $this->description = $description;
     }
@@ -49,7 +52,11 @@ class ActionFieldsRejectedException extends AgentAdmitException
         return $this->invalidFields;
     }
 
-    /** The hosted service's description of the accepted form, or null. */
+    /**
+     * The hosted service's description of the accepted form, or null. For
+     * the app's own logs: it is not part of getMessage() and no middleware
+     * passes it to the agent.
+     */
     public function getDescription(): ?string
     {
         return $this->description;

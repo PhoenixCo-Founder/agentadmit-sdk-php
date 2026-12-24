@@ -58,7 +58,11 @@ class IntrospectionClient
     /** Hosted cap on the request digest (chars). */
     public const MAX_DIGEST_LENGTH = 128;
 
-    /** Hosted cap on the app-supplied action summary (chars). */
+    /**
+     * Hosted cap on the app-supplied action summary, as the hosted service
+     * counts it: UTF-16 code units (a character outside the Basic
+     * Multilingual Plane, such as an emoji, counts as two). See capSummary().
+     */
     public const MAX_SUMMARY_LENGTH = 200;
 
     /**
@@ -161,6 +165,35 @@ class IntrospectionClient
     }
 
     /**
+     * SDK 1.16: the action summary as it is sent: trimmed, then cut to
+     * {@see MAX_SUMMARY_LENGTH} in the hosted service's unit, between
+     * characters (before 1.16 the cut was at 200 bytes and could split a
+     * character). Text that is not valid UTF-8 is cut at 200 bytes as before.
+     */
+    public static function capSummary(string $summary): string
+    {
+        $summary = trim($summary);
+        if (strlen($summary) <= self::MAX_SUMMARY_LENGTH) {
+            return $summary;
+        }
+        if (preg_match_all('/./us', $summary, $characters) === false) {
+            return substr($summary, 0, self::MAX_SUMMARY_LENGTH);
+        }
+
+        $kept = '';
+        $units = 0;
+        foreach ($characters[0] as $character) {
+            $units += strlen($character) === 4 ? 2 : 1;
+            if ($units > self::MAX_SUMMARY_LENGTH) {
+                break;
+            }
+            $kept .= $character;
+        }
+
+        return $kept;
+    }
+
+    /**
      * Validate an ag_at_ token via introspection.
      *
      * Automatically retries on HTTP 429 with exponential backoff + jitter.
@@ -201,19 +234,10 @@ class IntrospectionClient
      * @param string|null $requestDigest       sha256: digest of the raw request body
      * @param string|null $actionSummary       Plain-language description of this action
      *
-     * SDK 1.16: $actionMoney is the amount, currency and payee of an action
-     * that moves money: an {@see ActionMoney}, or an array with `amount` and
-     * `currency` as non-empty strings and an optional `payee` string. Sent as
-     * action_amount, action_currency and action_payee exactly as given (not
-     * trimmed or capped); null sends none. Money needs $scopeUsed: with a
-     * null, empty or blank scope the call throws before any request. A value in any other shape or of
-     * any other type throws {@see ActionMoneyOptionException} before any
-     * request is made (the parameter is declared mixed so that this one typed
-     * error covers every unusable value, false and numbers included).
+     * SDK 1.16: the signature is the one of 1.15. An action that moves money
+     * is verified with {@see verifyWithMoney()}.
      *
-     * @param ActionMoney|array|null $actionMoney Amount, currency and payee of this action
      * @return IntrospectionResult
-     * @throws ActionMoneyOptionException   When $actionMoney is not usable (nothing is sent)
      * @throws ActionFieldsRejectedException When the hosted service refuses the
      *                                       form of an action field (HTTP 400
      *                                       invalid_request + invalid_fields)
@@ -234,22 +258,110 @@ class IntrospectionClient
         bool $consentFirst = false,
         ?string $actionAttestationId = null,
         ?string $requestDigest = null,
-        ?string $actionSummary = null,
-        mixed $actionMoney = null
+        ?string $actionSummary = null
+    ): IntrospectionResult {
+        return $this->runVerify(
+            $token,
+            $scopeUsed,
+            $endpoint,
+            $method,
+            $consentFirst,
+            $actionAttestationId,
+            $requestDigest,
+            $actionSummary,
+            null
+        );
+    }
+
+    /**
+     * SDK 1.16: verify() for an action that moves money. $actionMoney is the
+     * amount, currency and payee: an {@see ActionMoney}, or an array with
+     * `amount` and `currency` as non-empty strings and an optional `payee`
+     * string. Sent as action_amount, action_currency and action_payee exactly
+     * as given (not trimmed or capped). The remaining arguments are those of
+     * verify(), in the same order.
+     *
+     * Money needs $scopeUsed: with a null, empty or blank scope the call
+     * throws before any request. A value in any other shape or of any other
+     * type throws {@see ActionMoneyOptionException} before any request is
+     * made (the parameter is declared mixed so that this one typed error
+     * covers every unusable value, false and numbers included). With null
+     * money this is verify() itself.
+     *
+     * A new method and not a ninth parameter of verify(), so that a subclass
+     * written against 1.15 that overrides verify() still loads. Such a
+     * subclass overrides this method too when its override should also see
+     * the calls that carry money: a call with money does not pass through
+     * verify().
+     *
+     * @param ActionMoney|array|null $actionMoney Amount, currency and payee of this action
+     * @throws ActionMoneyOptionException When $actionMoney is not usable (nothing is sent)
+     * @throws ActionFieldsRejectedException
+     * @throws VerificationDeniedException
+     * @throws AgentAdmitException
+     * @throws RateLimitException
+     */
+    public function verifyWithMoney(
+        string $token,
+        mixed $actionMoney,
+        ?string $scopeUsed = null,
+        ?string $endpoint = null,
+        ?string $method = null,
+        bool $consentFirst = false,
+        ?string $actionAttestationId = null,
+        ?string $requestDigest = null,
+        ?string $actionSummary = null
+    ): IntrospectionResult {
+        // Read once, before any request. The same immutable value goes out
+        // on every rate-limit retry.
+        $money = ActionMoney::from($actionMoney);
+        if ($money === null) {
+            return $this->verify(
+                $token,
+                $scopeUsed,
+                $endpoint,
+                $method,
+                $consentFirst,
+                $actionAttestationId,
+                $requestDigest,
+                $actionSummary
+            );
+        }
+        if ($scopeUsed === null || trim($scopeUsed) === '') {
+            // Money is shown and signed for one confirm-each-time scope: a
+            // call that names none is refused here, for direct callers too.
+            throw new ActionMoneyOptionException(ActionMoneyOptionException::REASON_NO_SCOPE);
+        }
+
+        return $this->runVerify(
+            $token,
+            $scopeUsed,
+            $endpoint,
+            $method,
+            $consentFirst,
+            $actionAttestationId,
+            $requestDigest,
+            $actionSummary,
+            $money
+        );
+    }
+
+    /** The one verify round trip behind verify() and verifyWithMoney(). */
+    private function runVerify(
+        string $token,
+        ?string $scopeUsed,
+        ?string $endpoint,
+        ?string $method,
+        bool $consentFirst,
+        ?string $actionAttestationId,
+        ?string $requestDigest,
+        ?string $actionSummary,
+        ?ActionMoney $money
     ): IntrospectionResult {
         $prefix = $this->config['token_prefix_access'] ?? 'ag_at_';
 
         if (!str_starts_with($token, $prefix)) {
             throw new AgentAdmitException('Not an AgentAdmit access token', 401);
-        }
-
-        // SDK 1.16: read once, before any request. The same immutable value
-        // goes out on every rate-limit retry.
-        $money = ActionMoney::from($actionMoney);
-        if ($money !== null && ($scopeUsed === null || trim($scopeUsed) === '')) {
-            // Money is shown and signed for one confirm-each-time scope: a
-            // call that names none is refused here, for direct callers too.
-            throw new ActionMoneyOptionException(ActionMoneyOptionException::REASON_NO_SCOPE);
         }
 
         $maxRetries = (int) ($this->config['max_retries'] ?? 3);
@@ -596,7 +708,9 @@ class IntrospectionClient
             if (!is_string($value)) {
                 continue;
             }
-            $value = substr(trim($value), 0, $max);
+            $value = $key === 'action_summary'
+                ? self::capSummary($value)
+                : substr(trim($value), 0, $max);
             if ($value !== '') {
                 $body[$key] = $value;
             }

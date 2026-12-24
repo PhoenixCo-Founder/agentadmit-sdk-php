@@ -46,8 +46,9 @@ class RequirePresence
             ], 401);
         }
 
-        // SDK 1.16: nothing of an earlier verification stays on the request.
-        $this->clearAgentVerificationAttributes($request);
+        // SDK 1.16: nothing of an earlier verification stays on the request
+        // (a CallerConsent verdict only when decided for this same token).
+        $this->clearForAgentPass($request, $token);
 
         try {
             // SDK 1.10: a presence gate enforces no single scope, so

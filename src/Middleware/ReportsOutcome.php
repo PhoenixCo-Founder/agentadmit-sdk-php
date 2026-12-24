@@ -20,7 +20,9 @@ trait ReportsOutcome
     /**
      * SDK 1.16: every request attribute an agent verification can write.
      * `agentadmit.consent` and `agentadmit.caller_class` are not in it: only
-     * the CallerConsent middleware writes them, and it clears them itself.
+     * the CallerConsent middleware writes them. It clears them itself, and a
+     * later pass with an agent token keeps them only for the credential they
+     * were decided for ({@see clearForAgentPass()}).
      *
      * @return string[]
      */
@@ -58,6 +60,45 @@ trait ReportsOutcome
     }
 
     /**
+     * SDK 1.16: the request attribute that ties a CallerConsent verdict for
+     * an external agent to the credential it was decided for: the SHA-256 of
+     * that bearer token. Private to the SDK's middlewares.
+     */
+    protected static function consentBindingAttribute(): string
+    {
+        return 'agentadmit.consent_binding';
+    }
+
+    protected static function consentBindingFor(string $token): string
+    {
+        return hash('sha256', $token);
+    }
+
+    /**
+     * SDK 1.16: the start of every pass of the scope and presence
+     * middlewares that carries an agent token, before any app hook and
+     * before verify. The agent attributes of an earlier verification go
+     * ({@see clearAgentVerificationAttributes()}). The caller class and
+     * consent verdict stay only when the CallerConsent middleware decided
+     * them for this same token (the two middlewares stacked on one route);
+     * decided for another credential, or for a caller without an agent
+     * token, they go too, with their binding.
+     */
+    protected function clearForAgentPass(Request $request, string $token): void
+    {
+        $binding = $request->attributes->get(self::consentBindingAttribute());
+        $sameCredential = is_string($binding) && hash_equals(self::consentBindingFor($token), $binding);
+
+        $this->clearAgentVerificationAttributes($request);
+
+        if (!$sameCredential) {
+            $request->attributes->remove('agentadmit.caller_class');
+            $request->attributes->remove('agentadmit.consent');
+            $request->attributes->remove(self::consentBindingAttribute());
+        }
+    }
+
+    /**
      * SDK 1.16: for a pass that finds no agent token on the request. Nothing
      * an agent call left may reach what runs next: every agent-only
      * attribute goes (also the ones a refused pass left without an
@@ -76,6 +117,7 @@ trait ReportsOutcome
         if ($request->attributes->get('agentadmit.auth_type') === 'agent') {
             $request->attributes->remove('agentadmit.auth_type');
         }
+        $request->attributes->remove(self::consentBindingAttribute());
         if ($request->attributes->get('agentadmit.caller_class') === ConsentClient::CALLER_CLASS_EXTERNAL_AGENT) {
             $request->attributes->remove('agentadmit.caller_class');
             $request->attributes->remove('agentadmit.consent');

@@ -7,6 +7,7 @@ use AgentAdmit\ActionMoney;
 use AgentAdmit\ActionMoneyOptionException;
 use AgentAdmit\AgentAdmitException;
 use AgentAdmit\IntrospectionClient;
+use AgentAdmit\IntrospectionResult;
 use AgentAdmit\RequestBodyException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -105,7 +106,7 @@ trait ConfirmsAction
             return [$digest, null];
         }
 
-        return [$digest, substr(trim($summary), 0, IntrospectionClient::MAX_SUMMARY_LENGTH)];
+        return [$digest, IntrospectionClient::capSummary($summary)];
     }
 
     /**
@@ -115,8 +116,9 @@ trait ConfirmsAction
      * {@see confirmEachTimeFields()} as before, then the money option.
      *
      * A route with a money option sends the body digest even when it has no
-     * summary hook. Money needs the scope this call exercises: verify()
-     * itself refuses money on a call that names none, before any request.
+     * summary hook. Money needs the scope this call exercises:
+     * verifyWithMoney() itself refuses money on a call that names none,
+     * before any request.
      *
      * @return array{0: ?string, 1: ?string, 2: ?ActionMoney} [$requestDigest, $actionSummary, $actionMoney]
      * @throws ActionMoneyOptionException
@@ -160,6 +162,47 @@ trait ConfirmsAction
     }
 
     /**
+     * SDK 1.16: the verify call of a gate. Without money it is verify() with
+     * the arguments 1.15 passed, so an app's subclass that overrides verify()
+     * still decides; with money it is verifyWithMoney().
+     */
+    protected function verifyAction(
+        IntrospectionClient $client,
+        string $token,
+        ?string $scope,
+        Request $request,
+        bool $consentFirst,
+        ?string $requestDigest,
+        ?string $actionSummary,
+        ?ActionMoney $actionMoney
+    ): IntrospectionResult {
+        if ($actionMoney === null) {
+            return $client->verify(
+                $token,
+                $scope,
+                $request->getPathInfo(),
+                $request->method(),
+                $consentFirst,
+                $this->actionAttestationId($request),
+                $requestDigest,
+                $actionSummary
+            );
+        }
+
+        return $client->verifyWithMoney(
+            $token,
+            $actionMoney,
+            $scope,
+            $request->getPathInfo(),
+            $request->method(),
+            $consentFirst,
+            $this->actionAttestationId($request),
+            $requestDigest,
+            $actionSummary
+        );
+    }
+
+    /**
      * SDK 1.16: the request body, read with a limit. A declared
      * Content-Length over the limit is refused unread; otherwise at most the
      * limit plus one byte is read from the body stream, which is enough to
@@ -173,6 +216,14 @@ trait ConfirmsAction
      *
      * A declared length is not compared with the bytes read: a server that
      * decompresses request bodies hands PHP more bytes than were declared.
+     *
+     * The stream is read to its end or to the limit plus one byte, whichever
+     * comes first: a read that returns nothing before the end is unreadable,
+     * never a shorter body. On a route with a money option an empty stream is
+     * unreadable too when the request had a body all the same (a declared
+     * length above zero, a multipart content type, uploaded files or parsed
+     * form fields): PHP parses a multipart form itself and leaves no raw
+     * bytes, so there would be money without a digest of the payload.
      *
      * @throws RequestBodyException
      */
@@ -188,16 +239,16 @@ trait ConfirmsAction
             }
         }
 
-        $body = false;
+        $body = null;
         try {
             // Not closed here: when the app gave the request a stream of its
             // own, this is that same stream and the handler reads it next.
             $stream = $request->getContent(true);
             if (is_resource($stream)) {
-                $body = stream_get_contents($stream, $max + 1);
+                $body = self::readStreamUpTo($stream, $max + 1);
             }
         } catch (\Throwable $e) {
-            $body = false;
+            $body = null;
         }
 
         if (!is_string($body)) {
@@ -206,8 +257,60 @@ trait ConfirmsAction
         if (strlen($body) > $max) {
             throw RequestBodyException::tooLarge($max);
         }
+        if ($moneyRoute && $body === '' && self::hasBodyWithoutRawBytes($request)) {
+            throw RequestBodyException::unreadable(true);
+        }
 
         return $body;
+    }
+
+    /**
+     * SDK 1.16: at most $limit bytes of the stream, read until its end or
+     * the limit. Null when a read fails or returns nothing before the end.
+     *
+     * @param resource $stream
+     */
+    private static function readStreamUpTo($stream, int $limit): ?string
+    {
+        $body = '';
+        while (strlen($body) < $limit) {
+            $chunk = stream_get_contents($stream, $limit - strlen($body));
+            if (!is_string($chunk)) {
+                return null;
+            }
+            $body .= $chunk;
+            if (feof($stream)) {
+                break;
+            }
+            if ($chunk === '') {
+                return null;
+            }
+        }
+
+        return $body;
+    }
+
+    /**
+     * SDK 1.16: true when the request had a body although its raw stream is
+     * empty: a declared length above zero, a multipart content type,
+     * uploaded files, or parsed form fields (a request bag that is the same
+     * object as the query bag is the query string, not a body).
+     */
+    private static function hasBodyWithoutRawBytes(Request $request): bool
+    {
+        $declared = $request->headers->get('Content-Length');
+        if (is_string($declared) && ctype_digit($declared) && ltrim($declared, '0') !== '') {
+            return true;
+        }
+        if ($request->files->count() > 0) {
+            return true;
+        }
+        $type = $request->headers->get('Content-Type');
+        if (is_string($type) && str_starts_with(strtolower(ltrim($type)), 'multipart/')) {
+            return true;
+        }
+
+        return $request->request !== $request->query && $request->request->count() > 0;
     }
 
     /** The configured body limit in bytes, or the default for anything that is not a positive whole number. */
@@ -227,8 +330,9 @@ trait ConfirmsAction
      * SDK 1.16: the JSON answer for an error of the app's own action fields
      * or of the request body on such a route, or null for any other error
      * (the caller's existing handling then applies). Built by the JSON
-     * encoder; the text is the exception's own fixed sentence, never the
-     * app's exception text. The app's own error, when there is one, is put on
+     * encoder; the text is the exception's own fixed sentence (for a refused
+     * field: plus the field names), never the app's exception text and never
+     * the hosted service's description. The app's own error, when there is one, is put on
      * the `agentadmit.action_money_error` request attribute for the app's
      * error reporting.
      */

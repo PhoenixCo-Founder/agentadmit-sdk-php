@@ -64,17 +64,17 @@ class RequireScope
             // ride along when a summary hook is configured for this route.
             // SDK 1.16: the action money option, the body limit that comes
             // with a summary hook or a money option, and nothing left on the
-            // request from an earlier verification.
-            $this->clearAgentVerificationAttributes($request);
+            // request from an earlier verification (a CallerConsent verdict
+            // stays only when it was decided for this same token).
+            $this->clearForAgentPass($request, $token);
             [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
-            $result = $this->client->verify(
+            $result = $this->verifyAction(
+                $this->client,
                 $token,
                 $scope,
-                $request->getPathInfo(),
-                $request->method(),
+                $request,
                 false,
-                $this->actionAttestationId($request),
                 $requestDigest,
                 $actionSummary,
                 $actionMoney

@@ -115,6 +115,7 @@ class CallerConsent
         $this->clearAgentVerificationAttributes($request);
         $request->attributes->remove('agentadmit.consent');
         $request->attributes->remove('agentadmit.caller_class');
+        $request->attributes->remove(self::consentBindingAttribute());
 
         $callerClass = $this->classifyCaller($request);
         $request->attributes->set('agentadmit.caller_class', $callerClass);
@@ -169,13 +170,12 @@ class CallerConsent
             // Declare the exact exercised scope in the same hosted round trip.
             // consent_first guarantees a denied caller class cannot learn
             // scope state before this middleware returns its consent 403.
-            $result = $this->introspection->verify(
-                $request->bearerToken(),
+            $result = $this->verifyAction(
+                $this->introspection,
+                (string) $request->bearerToken(),
                 $scope,
-                $request->getPathInfo(),
-                $request->method(),
+                $request,
                 true,
-                $this->actionAttestationId($request),
                 $requestDigest,
                 $actionSummary,
                 $actionMoney
@@ -258,6 +258,12 @@ class CallerConsent
 
         $this->attachAgentAdmitAttributes($request, $result);
         $request->attributes->set('agentadmit.consent', $verdict);
+        // SDK 1.16: the verdict is for this credential. A later pass on this
+        // request keeps it only when it carries the same token.
+        $request->attributes->set(
+            self::consentBindingAttribute(),
+            self::consentBindingFor((string) $request->bearerToken())
+        );
 
         return $this->withOutcomeReport($request, $next, $this->introspection, $result);
     }

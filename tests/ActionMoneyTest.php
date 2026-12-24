@@ -31,6 +31,7 @@ namespace AgentAdmit\Tests {
     use AgentAdmit\ConfirmationRequiredException;
     use AgentAdmit\ConsentClient;
     use AgentAdmit\IntrospectionClient;
+    use AgentAdmit\IntrospectionResult;
     use AgentAdmit\Middleware\CallerConsent;
     use AgentAdmit\Middleware\RequirePresence;
     use AgentAdmit\Middleware\RequireScope;
@@ -45,6 +46,79 @@ namespace AgentAdmit\Tests {
     use PHPUnit\Framework\Attributes\DataProvider;
     use PHPUnit\Framework\TestCase;
     use Symfony\Component\HttpFoundation\Response;
+
+    /**
+     * A body stream that returns its reads from a script; '' is a read that
+     * returns nothing although the stream has not ended.
+     */
+    class PausingStream
+    {
+        /** @var array<int, string> */
+        public static array $script = [];
+        public $context;
+        private int $i = 0;
+
+        public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool
+        {
+            $this->i = 0;
+
+            return true;
+        }
+
+        public function stream_read(int $count): string
+        {
+            return self::$script[$this->i++] ?? '';
+        }
+
+        public function stream_eof(): bool
+        {
+            return $this->i >= count(self::$script);
+        }
+
+        public function stream_seek(int $offset, int $whence): bool
+        {
+            if ($offset === 0 && $whence === SEEK_SET) {
+                $this->i = 0;
+
+                return true;
+            }
+
+            return false;
+        }
+
+        public function stream_tell(): int
+        {
+            return 0;
+        }
+
+        public function stream_stat(): array
+        {
+            return [];
+        }
+    }
+
+    /** A subclass as an app wrote it against 1.15: verify() with its eight parameters. */
+    class LegacyVerifyClient extends IntrospectionClient
+    {
+        public array $calls = [];
+
+        public function verify(
+            string $token,
+            ?string $scopeUsed = null,
+            ?string $endpoint = null,
+            ?string $method = null,
+            bool $consentFirst = false,
+            ?string $actionAttestationId = null,
+            ?string $requestDigest = null,
+            ?string $actionSummary = null
+        ): IntrospectionResult {
+            $this->calls[] = func_get_args();
+
+            return parent::verify(...func_get_args());
+        }
+
+        protected function waitBeforeRetry(int $totalMs): void {}
+    }
 
     /**
      * SDK 1.16: amount, currency and payee on confirm each time.
@@ -144,9 +218,9 @@ namespace AgentAdmit\Tests {
         {
             Http::fake(['*' => Http::response($this->active(), 200)]);
 
-            $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, 'sha256:aa', 'Pay invoice 1042', [
+            $this->client()->verifyWithMoney('ag_at_dummy', [
                 'amount' => ' 50.00 ', 'currency' => 'usd', 'payee' => " Alex\u{00A0}Rivera ",
-            ]);
+            ], 'write:payments', '/p', 'POST', false, null, 'sha256:aa', 'Pay invoice 1042');
 
             $body = Http::recorded()[0][0]->data();
             $this->assertSame(' 50.00 ', $body['action_amount']);
@@ -159,8 +233,8 @@ namespace AgentAdmit\Tests {
             Http::fake(['*' => Http::response($this->active(), 200)]);
 
             $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST');
-            $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, null, new ActionMoney('5000', 'JPY'));
-            $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, null, ['amount' => '1.250', 'currency' => 'KWD', 'payee' => null]);
+            $this->client()->verifyWithMoney('ag_at_dummy', new ActionMoney('5000', 'JPY'), 'write:payments', '/p', 'POST', false, null, null, null);
+            $this->client()->verifyWithMoney('ag_at_dummy', ['amount' => '1.250', 'currency' => 'KWD', 'payee' => null], 'write:payments', '/p', 'POST', false, null, null, null);
 
             $recorded = Http::recorded();
             $this->assertSame(['token' => 'ag_at_dummy', 'scope_used' => 'write:payments', 'endpoint' => '/p', 'method' => 'POST'], $recorded[0][0]->data());
@@ -199,7 +273,7 @@ namespace AgentAdmit\Tests {
             Http::fake(['*' => Http::response($this->active(), 200)]);
 
             try {
-                $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, null, $value);
+                $this->client()->verifyWithMoney('ag_at_dummy', $value, 'write:payments', '/p', 'POST', false, null, null, null);
                 $this->fail('expected ActionMoneyOptionException');
             } catch (ActionMoneyOptionException $e) {
                 $this->assertSame(500, $e->getStatusCode());
@@ -216,7 +290,7 @@ namespace AgentAdmit\Tests {
 
             foreach ([null, '', '   ', "\t\n"] as $scope) {
                 try {
-                    $this->client()->verify('ag_at_dummy', $scope, '/p', 'POST', false, null, null, null, ['amount' => '50.00', 'currency' => 'USD']);
+                    $this->client()->verifyWithMoney('ag_at_dummy', ['amount' => '50.00', 'currency' => 'USD'], $scope, '/p', 'POST', false, null, null, null);
                     $this->fail('expected ActionMoneyOptionException');
                 } catch (ActionMoneyOptionException $e) {
                     $this->assertSame('no_scope', $e->getReason());
@@ -258,7 +332,7 @@ namespace AgentAdmit\Tests {
 
             try {
                 $money = new ActionMoney($amount, $currency, $payee);
-                $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, null, $money);
+                $this->client()->verifyWithMoney('ag_at_dummy', $money, 'write:payments', '/p', 'POST', false, null, null, null);
                 $this->fail('expected ActionMoneyOptionException');
             } catch (ActionMoneyOptionException $e) {
                 $this->assertSame('unusable_value', $e->getReason());
@@ -275,9 +349,9 @@ namespace AgentAdmit\Tests {
                 ->push(['error' => 'rate_limited'], 429)
                 ->push($this->active(), 200)]);
 
-            $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, 'sha256:aa', null, [
+            $this->client()->verifyWithMoney('ag_at_dummy', [
                 'amount' => '50.00', 'currency' => 'USD', 'payee' => 'Alex Rivera',
-            ]);
+            ], 'write:payments', '/p', 'POST', false, null, 'sha256:aa', null);
 
             $recorded = Http::recorded();
             $this->assertCount(2, $recorded);
@@ -289,18 +363,19 @@ namespace AgentAdmit\Tests {
         {
             Http::fake(['*' => Http::response([
                 'error' => 'invalid_request',
-                'error_description' => 'action_amount must have exactly 2 decimals for USD.',
+                'error_description' => 'DIAG-7731 action_amount must have exactly 2 decimals for USD.',
                 'invalid_fields' => ['action_amount'],
             ], 400)]);
 
             try {
-                $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, null, ['amount' => '50', 'currency' => 'USD']);
+                $this->client()->verifyWithMoney('ag_at_dummy', ['amount' => '50', 'currency' => 'USD'], 'write:payments', '/p', 'POST', false, null, null, null);
                 $this->fail('expected ActionFieldsRejectedException');
             } catch (ActionFieldsRejectedException $e) {
                 $this->assertSame(500, $e->getStatusCode());
                 $this->assertSame('server_error', $e->getErrorCode());
                 $this->assertSame(['action_amount'], $e->getInvalidFields());
-                $this->assertSame('action_amount must have exactly 2 decimals for USD.', $e->getDescription());
+                $this->assertSame('DIAG-7731 action_amount must have exactly 2 decimals for USD.', $e->getDescription());
+                $this->assertSame('The authorization service refused action field(s) action_amount', $e->getMessage());
             }
         }
 
@@ -572,7 +647,7 @@ namespace AgentAdmit\Tests {
                 Http::swap(new Factory());
                 Http::fake(['*' => Http::response([
                     'error' => 'invalid_request',
-                    'error_description' => 'action_amount must have exactly 2 decimals for USD.',
+                    'error_description' => 'DIAG-7731 you sent 50 for card 4111111111111111.',
                     'invalid_fields' => ['action_amount'],
                 ], 400)]);
 
@@ -582,9 +657,11 @@ namespace AgentAdmit\Tests {
                 $this->assertFalse($ran);
                 $this->assertSame([
                     'error' => 'server_error',
-                    'error_description' => 'The authorization service refused action field(s) action_amount: '
-                        . 'action_amount must have exactly 2 decimals for USD.',
+                    'error_description' => 'The authorization service refused action field(s) action_amount',
                 ], $this->json($response));
+                // The hosted description is free text: it reaches neither the agent nor the log.
+                $this->assertStringNotContainsString('DIAG-7731', $response->getContent());
+                $this->assertStringNotContainsString('DIAG-7731', implode("\n", Log::getFacadeRoot()->lines));
             }
         }
 
@@ -1033,6 +1110,311 @@ namespace AgentAdmit\Tests {
             $this->assertFalse($ran);
             $confirmation = $this->json($response)['confirmation'];
             $this->assertSame(['50.00', 'USD', 'Alex Rivera'], [$confirmation['amount'], $confirmation['currency'], $confirmation['payee']]);
+        }
+
+        // ---------------------------------------------------------------
+        // Second read 2
+        // ---------------------------------------------------------------
+
+        /** @return object[] the gates that verify an agent token and decide no consent */
+        private function agentGates(): array
+        {
+            return [
+                new RequireScope($this->client()),
+                new RequireScopeIfAgent($this->client()),
+                new RequirePresence($this->client()),
+            ];
+        }
+
+        private function resetConfig(array $extra = []): void
+        {
+            $GLOBALS['__agentadmit_test_config'] = array_merge(['agentadmit.token_prefix_access' => 'ag_at_'], $extra);
+        }
+
+        private function fakeVerify(array $body): void
+        {
+            Http::swap(new Factory());
+            Http::fake(['*' => Http::response($body, 200)]);
+        }
+
+        public function testAConsentVerdictStaysOnlyWithTheCredentialItWasDecidedFor(): void
+        {
+            $pair = ['agentadmit.consent', 'agentadmit.caller_class', 'agentadmit.consent_binding'];
+
+            foreach ($this->agentGates() as $gate) {
+                foreach (['accepted', 'refused'] as $outcome) {
+                    $label = get_class($gate) . ' ' . $outcome;
+
+                    // CallerConsent decides for one credential.
+                    $this->resetConfig();
+                    $this->fakeVerify($this->active(['presence' => ['verified' => true]]));
+                    $request = $this->agentRequest();
+                    [, $ran] = $this->pass($this->gates()[2], $request);
+                    $this->assertTrue($ran, $label);
+                    $this->assertSame(['granted' => true], $request->attributes->get('agentadmit.consent'));
+                    $this->assertSame(ConsentClient::CALLER_CLASS_EXTERNAL_AGENT, $request->attributes->get('agentadmit.caller_class'));
+                    $this->assertSame(hash('sha256', 'ag_at_dummy'), $request->attributes->get('agentadmit.consent_binding'));
+
+                    // The same Request object with another agent credential.
+                    $request->headers->set('Authorization', 'Bearer ag_at_other');
+                    $seen = null;
+                    $this->resetConfig(['agentadmit.confirm_each_time.summaries.pay' => function (Request $r) use (&$seen) {
+                        $seen = $this->agentAttributeNames($r);
+
+                        return 'Pay invoice 1042';
+                    }]);
+                    $this->fakeVerify($outcome === 'accepted'
+                        ? $this->active(['user_id' => 'user_2', 'presence' => ['verified' => true]])
+                        : ['active' => false, 'error' => 'token_revoked']);
+
+                    [, $ran] = $this->pass($gate, $request);
+
+                    $this->assertSame($outcome === 'accepted', $ran, $label);
+                    if (!$gate instanceof RequirePresence) {
+                        $this->assertSame([], $seen, $label . ': what the hook read');
+                    }
+                    foreach ($pair as $name) {
+                        $this->assertFalse($request->attributes->has($name), $label . ' ' . $name);
+                    }
+                    if ($outcome === 'accepted') {
+                        $this->assertSame('user_2', $request->attributes->get('agentadmit.user_id'));
+                    } else {
+                        $this->assertSame([], $this->agentAttributeNames($request), $label);
+                    }
+                }
+
+                // A decision for a caller without an agent token does not stay for an agent token.
+                $this->resetConfig();
+                $this->fakeVerify($this->active(['presence' => ['verified' => true]]));
+                $request = $this->agentRequest();
+                $request->attributes->set('agentadmit.auth_type', 'user');
+                $request->attributes->set('agentadmit.caller_class', ConsentClient::CALLER_CLASS_HUMAN_SESSION);
+                $request->attributes->set('agentadmit.consent', ['granted' => true]);
+                [, $ran] = $this->pass($gate, $request);
+                $this->assertTrue($ran);
+                $this->assertSame('agent', $request->attributes->get('agentadmit.auth_type'));
+                foreach ($pair as $name) {
+                    $this->assertFalse($request->attributes->has($name), get_class($gate) . ' ' . $name);
+                }
+            }
+        }
+
+        public function testTheVerdictStaysForTheSameCredentialAndGoesWithIt(): void
+        {
+            foreach ($this->agentGates() as $gate) {
+                // CallerConsent and a second gate stacked on one route, one credential.
+                $this->resetConfig();
+                $this->fakeVerify($this->active(['presence' => ['verified' => true]]));
+                $request = $this->agentRequest();
+                $this->pass($this->gates()[2], $request);
+
+                [, $ran] = $this->pass($gate, $request);
+
+                $this->assertTrue($ran, get_class($gate));
+                $this->assertSame(['granted' => true], $request->attributes->get('agentadmit.consent'));
+                $this->assertSame(ConsentClient::CALLER_CLASS_EXTERNAL_AGENT, $request->attributes->get('agentadmit.caller_class'));
+                $this->assertSame(hash('sha256', 'ag_at_dummy'), $request->attributes->get('agentadmit.consent_binding'));
+
+                // The credential is gone: so is everything decided for it.
+                $request->headers->remove('Authorization');
+                $this->pass($gate, $request);
+                $this->assertSame([], $this->agentAttributeNames($request), get_class($gate));
+            }
+
+            // CallerConsent starts from a request without a binding of an earlier decision.
+            $this->resetConfig();
+            $request = Request::create('/api/payments', 'POST');
+            $request->attributes->set('agentadmit.consent_binding', hash('sha256', 'ag_at_dummy'));
+            [, $ran] = $this->pass($this->gates()[2], $request, null, null);
+            $this->assertTrue($ran);
+            $this->assertSame(['agentadmit.auth_type', 'agentadmit.caller_class'], $this->agentAttributeNames($request));
+        }
+
+        public static function bodiesWithoutRawBytes(): array
+        {
+            return [
+                'parsed form fields' => [['amount_text' => '50.00'], false, []],
+                'an uploaded file' => [[], true, []],
+                'a multipart content type' => [[], false, ['CONTENT_TYPE' => 'Multipart/Form-Data; boundary=x']],
+                'a declared length' => [[], false, ['CONTENT_LENGTH' => '726']],
+            ];
+        }
+
+        #[DataProvider('bodiesWithoutRawBytes')]
+        public function testABodyThatLeftNoRawBytesIsRefusedOnAMoneyRoute(array $fields, bool $file, array $server): void
+        {
+            foreach ($this->gates() as $gate) {
+                $called = 0;
+                $this->resetConfig(['agentadmit.confirm_each_time.money.pay' => function () use (&$called) {
+                    $called++;
+
+                    return ['amount' => '50.00', 'currency' => 'USD'];
+                }]);
+                $this->fakeVerify($this->active());
+                $files = $file
+                    ? ['doc' => new \Symfony\Component\HttpFoundation\File\UploadedFile(__FILE__, 'doc.txt', null, null, true)]
+                    : [];
+                $request = Request::create('/api/payments', 'POST', $fields, [], $files, $server);
+                $request->headers->set('Authorization', 'Bearer ag_at_dummy');
+                $this->assertSame('', $request->getContent());
+
+                [$response, $ran] = $this->pass($gate, $request);
+
+                $this->assertSame(500, $response->getStatusCode(), get_class($gate));
+                $this->assertSame('server_error', $this->json($response)['error']);
+                $this->assertFalse($ran);
+                $this->assertSame(0, $called);
+                $this->assertCount(0, Http::recorded());
+            }
+        }
+
+        public function testARequestWithoutABodyAndASummaryOnlyRouteAreAsBefore(): void
+        {
+            // A money route called without any body: money, no digest.
+            $this->resetConfig(['agentadmit.confirm_each_time.money.pay' => fn () => ['amount' => '50.00', 'currency' => 'USD']]);
+            // A GET whose request bag is the same object as its query bag: not a body.
+            $get = Request::create('/api/payments?invoice=1042', 'GET');
+            $get->request = $get->query;
+            foreach ([
+                Request::create('/api/payments/7/capture', 'POST'),
+                Request::create('/api/payments/7/capture', 'POST', [], [], [], ['CONTENT_LENGTH' => '0']),
+                $get,
+            ] as $request) {
+                $this->fakeVerify($this->active());
+                $request->headers->set('Authorization', 'Bearer ag_at_dummy');
+
+                [, $ran] = $this->pass(new RequireScope($this->client()), $request);
+
+                $this->assertTrue($ran, $request->getRequestUri());
+                $body = Http::recorded()[0][0]->data();
+                $this->assertSame('50.00', $body['action_amount']);
+                $this->assertArrayNotHasKey('request_digest', $body);
+            }
+
+            // A summary-only route with a parsed form: the summary without a digest, as on 1.15.
+            $this->resetConfig(['agentadmit.confirm_each_time.summaries.pay' => fn (Request $r) => 'Pay ' . $r->input('payee_name')]);
+            $this->fakeVerify($this->active());
+            $request = Request::create('/api/payments', 'POST', ['payee_name' => 'Alex Rivera']);
+            $request->headers->set('Authorization', 'Bearer ag_at_dummy');
+
+            [, $ran] = $this->pass(new RequireScope($this->client()), $request);
+
+            $this->assertTrue($ran);
+            $body = Http::recorded()[0][0]->data();
+            $this->assertSame('Pay Alex Rivera', $body['action_summary']);
+            $this->assertArrayNotHasKey('request_digest', $body);
+        }
+
+        public function testABodyStreamThatPausesIsReadToItsEndOrRefused(): void
+        {
+            if (!in_array('aapause', stream_get_wrappers(), true)) {
+                stream_wrapper_register('aapause', PausingStream::class);
+            }
+            $first = substr(self::RAW, 0, 30);
+            $rest = substr(self::RAW, 30);
+
+            foreach ([
+                'agentadmit.confirm_each_time.money.pay' => [['amount' => '50.00', 'currency' => 'USD'], 500, 'server_error'],
+                'agentadmit.confirm_each_time.summaries.pay' => ['Pay invoice 1042', 400, 'invalid_request'],
+            ] as $configKey => [$value, $status, $code]) {
+                $make = function () use ($configKey, $value): Request {
+                    $this->resetConfig([$configKey => fn () => $value]);
+                    $this->fakeVerify($this->active());
+                    $request = new Request([], [], [], [], [], ['REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/api/payments'], fopen('aapause://body', 'r'));
+                    $request->headers->set('Authorization', 'Bearer ag_at_dummy');
+
+                    return $request;
+                };
+
+                // One read returns nothing before the last chunk: the whole body is read and digested.
+                PausingStream::$script = [$first, '', $rest];
+                [, $ran] = $this->pass(new RequireScope($this->client()), $make());
+                $this->assertTrue($ran, $configKey);
+                $this->assertSame('sha256:' . hash('sha256', self::RAW), Http::recorded()[0][0]->data()['request_digest']);
+
+                // No progress before the end: unreadable, never a shorter body.
+                PausingStream::$script = [$first, '', '', $rest];
+                [$response, $ran] = $this->pass(new RequireScope($this->client()), $make());
+                $this->assertFalse($ran, $configKey);
+                $this->assertSame($status, $response->getStatusCode());
+                $this->assertSame($code, $this->json($response)['error']);
+                $this->assertCount(0, Http::recorded());
+            }
+        }
+
+        public function testASubclassThatOverridesVerifyAsIn115StillLoadsAndDecides(): void
+        {
+            // Without money every gate calls verify() with the arguments 1.15 passed.
+            $this->resetConfig(['agentadmit.confirm_each_time.summaries.pay' => fn () => 'Pay invoice 1042']);
+            foreach (['scope', 'scope_if_agent', 'caller_consent', 'presence'] as $kind) {
+                $client = new LegacyVerifyClient(['api_key' => 'aa_test_dummy']);
+                $gate = match ($kind) {
+                    'scope' => new RequireScope($client),
+                    'scope_if_agent' => new RequireScopeIfAgent($client),
+                    'caller_consent' => new CallerConsent($client, new ConsentClient(['api_key' => 'aa_test_dummy', 'app_id' => 'app_test'])),
+                    'presence' => new RequirePresence($client),
+                };
+                $this->fakeVerify($this->active(['presence' => ['verified' => true]]));
+
+                [, $ran] = $this->pass($gate, $this->agentRequest());
+
+                $this->assertTrue($ran, $kind);
+                $this->assertCount(1, $client->calls, $kind);
+                $this->assertLessThanOrEqual(8, count($client->calls[0]), $kind);
+                $this->assertSame('ag_at_dummy', $client->calls[0][0]);
+            }
+
+            // With money the gate calls verifyWithMoney(), which does not pass through verify().
+            $this->resetConfig(['agentadmit.confirm_each_time.money.pay' => $this->moneyHook()]);
+            $this->fakeVerify($this->active());
+            $client = new LegacyVerifyClient(['api_key' => 'aa_test_dummy']);
+            [, $ran] = $this->pass(new RequireScope($client), $this->agentRequest());
+            $this->assertTrue($ran);
+            $this->assertCount(0, $client->calls);
+            $this->assertSame('50.00', Http::recorded()[0][0]->data()['action_amount']);
+
+            // verifyWithMoney() with null money is verify() itself.
+            $this->fakeVerify($this->active());
+            $client = new LegacyVerifyClient(['api_key' => 'aa_test_dummy']);
+            $client->verifyWithMoney('ag_at_dummy', null, 'write:payments', '/p', 'POST');
+            $this->assertSame([['ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, null]], $client->calls);
+            $this->assertArrayNotHasKey('action_amount', Http::recorded()[0][0]->data());
+
+            // A ninth argument given to verify() is not money: PHP drops it, and nothing is sent as money.
+            $this->fakeVerify($this->active());
+            $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST');
+            $this->assertSame(8, (new \ReflectionMethod(IntrospectionClient::class, 'verify'))->getNumberOfParameters());
+        }
+
+        public function testTheSummaryIsCutBetweenCharactersInTheHostedUnit(): void
+        {
+            $a = str_repeat('a', 199);
+            $cases = [
+                'an accent at the boundary' => [$a . 'é' . 'zzz', $a . 'é'],
+                'an emoji across the boundary' => [$a . "\u{1F600}" . 'z', $a],
+                'an emoji inside counts as two' => ["\u{1F600}" . $a, "\u{1F600}" . str_repeat('a', 198)],
+                'accents only' => [str_repeat('é', 201), str_repeat('é', 200)],
+                'short and trimmed' => ['  Pay invoice 1042  ', 'Pay invoice 1042'],
+            ];
+
+            foreach ($cases as $name => [$given, $expected]) {
+                $this->assertSame($expected, IntrospectionClient::capSummary($given), $name);
+                $this->assertSame(1, preg_match('//u', IntrospectionClient::capSummary($given)), $name);
+
+                // A direct caller.
+                $this->fakeVerify($this->active());
+                $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, $given);
+                $this->assertSame($expected, Http::recorded()[0][0]->data()['action_summary'], $name);
+
+                // A gate's summary hook.
+                $this->resetConfig(['agentadmit.confirm_each_time.summaries.pay' => fn () => $given]);
+                $this->fakeVerify($this->active());
+                $this->pass(new RequireScope($this->client()), $this->agentRequest());
+                $this->assertSame($expected, Http::recorded()[0][0]->data()['action_summary'], $name);
+            }
+
+            // Text that is not valid UTF-8 keeps the byte cut of 1.15.
+            $this->assertSame(str_repeat('a', 200), IntrospectionClient::capSummary(str_repeat('a', 250) . "\xC3"));
         }
     }
 }
