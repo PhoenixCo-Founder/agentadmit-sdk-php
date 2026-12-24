@@ -58,8 +58,21 @@ class IntrospectionClient
     /** Hosted cap on the request digest (chars). */
     public const MAX_DIGEST_LENGTH = 128;
 
-    /** Hosted cap on the app-supplied action summary (chars). */
+    /**
+     * Hosted cap on the app-supplied action summary, as the hosted service
+     * counts it: UTF-16 code units (a character outside the Basic
+     * Multilingual Plane, such as an emoji, counts as two). See capSummary().
+     */
     public const MAX_SUMMARY_LENGTH = 200;
+
+    /**
+     * SDK 1.16: the largest request body (bytes) a middleware reads on a route
+     * with an action summary or an action money option, unless
+     * `agentadmit.confirm_each_time.max_body_bytes` sets another. 10 MiB: the
+     * number the Go and Java SDKs use, which is the cap Go's net/http puts on
+     * a URL-encoded form body (net/http/request.go, parsePostForm).
+     */
+    public const DEFAULT_MAX_ACTION_BODY_BYTES = 10485760;
 
     /**
      * Request header an agent sets on its retry after the human confirmed.
@@ -152,6 +165,46 @@ class IntrospectionClient
     }
 
     /**
+     * SDK 1.16: the action summary as it is sent: trimmed, cut to
+     * {@see MAX_SUMMARY_LENGTH} in the hosted service's unit, between
+     * characters (before 1.16 the cut was at 200 bytes and could split a
+     * character), and trimmed at the cut, so that capping a capped summary
+     * changes nothing. Text that is not valid UTF-8 up to the cut is cut at
+     * 200 bytes as before.
+     *
+     * Only the start of the text is looked at, one character at a time, and
+     * nothing is built per character: a summary of several megabytes costs
+     * no more than a short one.
+     */
+    public static function capSummary(string $summary): string
+    {
+        $summary = trim($summary);
+        $length = strlen($summary);
+        if ($length <= self::MAX_SUMMARY_LENGTH) {
+            return $summary;
+        }
+
+        $end = 0;
+        $units = 0;
+        while ($end < $length) {
+            $lead = ord($summary[$end]);
+            $bytes = $lead < 0x80 ? 1 : ($lead >= 0xF0 ? 4 : ($lead >= 0xE0 ? 3 : 2));
+            $units += $bytes === 4 ? 2 : 1;
+            if ($units > self::MAX_SUMMARY_LENGTH) {
+                break;
+            }
+            $end += $bytes;
+        }
+
+        $kept = substr($summary, 0, $end);
+        if (preg_match('//u', $kept) !== 1) {
+            $kept = substr($summary, 0, self::MAX_SUMMARY_LENGTH);
+        }
+
+        return rtrim($kept);
+    }
+
+    /**
      * Validate an ag_at_ token via introspection.
      *
      * Automatically retries on HTTP 429 with exponential backoff + jitter.
@@ -191,7 +244,14 @@ class IntrospectionClient
      * @param string|null $actionAttestationId Attestation id from the agent's retry header
      * @param string|null $requestDigest       sha256: digest of the raw request body
      * @param string|null $actionSummary       Plain-language description of this action
+     *
+     * SDK 1.16: the signature is the one of 1.15. An action that moves money
+     * is verified with {@see verifyWithMoney()}.
+     *
      * @return IntrospectionResult
+     * @throws ActionFieldsRejectedException When the hosted service refuses the
+     *                                       form of an action field (HTTP 400
+     *                                       invalid_request + invalid_fields)
      * @throws VerificationDeniedException When the hosted service refuses an
      *                                     otherwise-active call (active: true
      *                                     with a string error field); the
@@ -210,6 +270,104 @@ class IntrospectionClient
         ?string $actionAttestationId = null,
         ?string $requestDigest = null,
         ?string $actionSummary = null
+    ): IntrospectionResult {
+        return $this->runVerify(
+            $token,
+            $scopeUsed,
+            $endpoint,
+            $method,
+            $consentFirst,
+            $actionAttestationId,
+            $requestDigest,
+            $actionSummary,
+            null
+        );
+    }
+
+    /**
+     * SDK 1.16: verify() for an action that moves money. $actionMoney is the
+     * amount, currency and payee: an {@see ActionMoney}, or an array with
+     * `amount` and `currency` as non-empty strings and an optional `payee`
+     * string. Sent as action_amount, action_currency and action_payee exactly
+     * as given (not trimmed or capped). The remaining arguments are those of
+     * verify(), in the same order.
+     *
+     * Money needs $scopeUsed: with a null, empty or blank scope the call
+     * throws before any request. A value in any other shape or of any other
+     * type throws {@see ActionMoneyOptionException} before any request is
+     * made (the parameter is declared mixed so that this one typed error
+     * covers every unusable value, false and numbers included). With null
+     * money this is verify() itself.
+     *
+     * A new method and not a ninth parameter of verify(), so that a subclass
+     * written against 1.15 that overrides verify() still loads. Such a
+     * subclass overrides this method too when its override should also see
+     * the calls that carry money: a call with money does not pass through
+     * verify().
+     *
+     * @param ActionMoney|array|null $actionMoney Amount, currency and payee of this action
+     * @throws ActionMoneyOptionException When $actionMoney is not usable (nothing is sent)
+     * @throws ActionFieldsRejectedException
+     * @throws VerificationDeniedException
+     * @throws AgentAdmitException
+     * @throws RateLimitException
+     */
+    public function verifyWithMoney(
+        string $token,
+        mixed $actionMoney,
+        ?string $scopeUsed = null,
+        ?string $endpoint = null,
+        ?string $method = null,
+        bool $consentFirst = false,
+        ?string $actionAttestationId = null,
+        ?string $requestDigest = null,
+        ?string $actionSummary = null
+    ): IntrospectionResult {
+        // Read once, before any request. The same immutable value goes out
+        // on every rate-limit retry.
+        $money = ActionMoney::from($actionMoney);
+        if ($money === null) {
+            return $this->verify(
+                $token,
+                $scopeUsed,
+                $endpoint,
+                $method,
+                $consentFirst,
+                $actionAttestationId,
+                $requestDigest,
+                $actionSummary
+            );
+        }
+        if ($scopeUsed === null || trim($scopeUsed) === '') {
+            // Money is shown and signed for one confirm-each-time scope: a
+            // call that names none is refused here, for direct callers too.
+            throw new ActionMoneyOptionException(ActionMoneyOptionException::REASON_NO_SCOPE);
+        }
+
+        return $this->runVerify(
+            $token,
+            $scopeUsed,
+            $endpoint,
+            $method,
+            $consentFirst,
+            $actionAttestationId,
+            $requestDigest,
+            $actionSummary,
+            $money
+        );
+    }
+
+    /** The one verify round trip behind verify() and verifyWithMoney(). */
+    private function runVerify(
+        string $token,
+        ?string $scopeUsed,
+        ?string $endpoint,
+        ?string $method,
+        bool $consentFirst,
+        ?string $actionAttestationId,
+        ?string $requestDigest,
+        ?string $actionSummary,
+        ?ActionMoney $money
     ): IntrospectionResult {
         $prefix = $this->config['token_prefix_access'] ?? 'ag_at_';
 
@@ -231,6 +389,9 @@ class IntrospectionClient
             $requestDigest,
             $actionSummary
         );
+        if ($money !== null) {
+            $body += $money->toVerifyFields();
+        }
 
         for ($attempt = 0; $attempt <= $maxRetries; $attempt++) {
             try {
@@ -298,9 +459,21 @@ class IntrospectionClient
                 if ($status === 401) {
                     $data = $response->json();
                     throw new AgentAdmitException(
-                        $data['error_description'] ?? 'Token validation failed',
+                        is_array($data) && is_string($data['error_description'] ?? null)
+                            ? $data['error_description']
+                            : 'Token validation failed',
                         401
                     );
+                }
+
+                // SDK 1.16: a 400 that names only action fields is the app's
+                // own value in a form the hosted service does not accept, not
+                // a service failure and not the agent's token.
+                if ($status === 400) {
+                    $rejected = ActionFieldsRejectedException::fromResponseBody($response->json());
+                    if ($rejected !== null) {
+                        throw $rejected;
+                    }
                 }
 
                 // M5: Treat any non-2xx response as a service error.
@@ -315,8 +488,10 @@ class IntrospectionClient
 
                 // M5: Require active to be strictly the boolean true (RFC 7662).
                 // Any other value — false, 1, "true", null, missing — means invalid.
-                if (($data['active'] ?? null) !== true) {
-                    $reason = $data['error'] ?? self::ERROR_INVALID_TOKEN;
+                if (!is_array($data) || ($data['active'] ?? null) !== true) {
+                    $reason = is_array($data) && is_string($data['error'] ?? null)
+                        ? $data['error']
+                        : self::ERROR_INVALID_TOKEN;
                     throw new AgentAdmitException('Token is not active: ' . $reason, 401, $reason);
                 }
 
@@ -544,7 +719,9 @@ class IntrospectionClient
             if (!is_string($value)) {
                 continue;
             }
-            $value = substr(trim($value), 0, $max);
+            $value = $key === 'action_summary'
+                ? self::capSummary($value)
+                : substr(trim($value), 0, $max);
             if ($value !== '') {
                 $body[$key] = $value;
             }

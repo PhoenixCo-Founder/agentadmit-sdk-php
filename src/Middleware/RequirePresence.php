@@ -38,11 +38,17 @@ class RequirePresence
         $prefix = config('agentadmit.token_prefix_access', 'ag_at_');
 
         if (!$token || !str_starts_with($token, $prefix)) {
+            $this->clearAgentStateForTokenlessPass($request);
+
             return response()->json([
                 'error' => 'invalid_token',
                 'error_description' => 'AgentAdmit token required',
             ], 401);
         }
+
+        // SDK 1.16: nothing of an earlier verification stays on the request
+        // (a CallerConsent verdict only when decided for this same token).
+        $this->clearForAgentPass($request, $token);
 
         try {
             // SDK 1.10: a presence gate enforces no single scope, so

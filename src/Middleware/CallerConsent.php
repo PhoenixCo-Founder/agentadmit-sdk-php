@@ -109,6 +109,14 @@ class CallerConsent
 
     public function handle(Request $request, Closure $next, ?string $scope = null, ?string $summaryKey = null): Response
     {
+        // SDK 1.16: this middleware decides for every caller class, so it
+        // starts from a request that holds nothing of an earlier decision:
+        // cleared before classifyCaller() runs the app's classify_non_agent.
+        $this->clearAgentVerificationAttributes($request);
+        $request->attributes->remove('agentadmit.consent');
+        $request->attributes->remove('agentadmit.caller_class');
+        $request->attributes->remove(self::consentBindingAttribute());
+
         $callerClass = $this->classifyCaller($request);
         $request->attributes->set('agentadmit.caller_class', $callerClass);
 
@@ -153,23 +161,30 @@ class CallerConsent
      */
     private function handleExternalAgent(Request $request, Closure $next, ?string $scope, ?string $summaryKey = null): Response
     {
+        // SDK 1.16: the credential is read once, before any app hook. This
+        // value is what is verified and what the verdict is bound to,
+        // whatever a hook, an overridden verify() or a ledger client does to
+        // the request's Authorization header meanwhile.
+        $token = (string) $request->bearerToken();
+
         try {
             // SDK 1.11 confirm-each-time: attestation header always, digest
             // and summary when a summary hook is configured for this route.
-            [$requestDigest, $actionSummary] = $this->confirmEachTimeFields($request, $summaryKey);
+            // SDK 1.16: the action money option and the body limit.
+            [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
             // Declare the exact exercised scope in the same hosted round trip.
             // consent_first guarantees a denied caller class cannot learn
             // scope state before this middleware returns its consent 403.
-            $result = $this->introspection->verify(
-                $request->bearerToken(),
+            $result = $this->verifyAction(
+                $this->introspection,
+                $token,
                 $scope,
-                $request->getPathInfo(),
-                $request->method(),
+                $request,
                 true,
-                $this->actionAttestationId($request),
                 $requestDigest,
-                $actionSummary
+                $actionSummary,
+                $actionMoney
             );
         } catch (VerificationDeniedException $e) {
             // SDK 1.10: the hosted service refused this otherwise-active call
@@ -179,6 +194,12 @@ class CallerConsent
 
             return response()->json($e->getDenialBody(), 403);
         } catch (AgentAdmitException $e) {
+            // SDK 1.16: the app's own action fields or the request body.
+            $actionError = $this->actionErrorResponse($request, $e);
+            if ($actionError !== null) {
+                return $actionError;
+            }
+
             Log::error('AgentAdmit CallerConsent verify error: ' . $e->getMessage());
             $is401 = $e->getStatusCode() === 401;
 
@@ -243,6 +264,9 @@ class CallerConsent
 
         $this->attachAgentAdmitAttributes($request, $result);
         $request->attributes->set('agentadmit.consent', $verdict);
+        // SDK 1.16: the verdict is for the credential that was verified. A
+        // later pass on this request keeps it only when it carries that token.
+        $request->attributes->set(self::consentBindingAttribute(), self::consentBindingFor($token));
 
         return $this->withOutcomeReport($request, $next, $this->introspection, $result);
     }

@@ -43,7 +43,8 @@ class ConfirmationDeclinedException extends VerificationDeniedException
     /**
      * The decline: {action_session_id, declined_at, hold_until, scope, method,
      * endpoint, request_digest, summary}. The last four are nullable strings;
-     * the first four are always strings.
+     * the first four are always strings. Since 1.16 `amount`, `currency` and
+     * `payee` follow as strings when the declined action has them.
      */
     public function getDeclined(): array
     {
@@ -104,6 +105,26 @@ class ConfirmationDeclinedException extends VerificationDeniedException
             'endpoint'          => $nullable($raw['endpoint'] ?? null),
             'request_digest'    => $nullable($raw['request_digest'] ?? null),
             'summary'           => $nullable($raw['summary'] ?? null),
-        ];
+        ] + self::moneyMembers($raw);
+    }
+
+    /**
+     * SDK 1.16: the `amount`, `currency` and `payee` of a `confirmation` or
+     * `declined` block, each kept only when the hosted service sent it as a
+     * string. A block for an action without money gains no key, so it is
+     * what it was before 1.16.
+     *
+     * @return array<string, string>
+     */
+    public static function moneyMembers(array $raw): array
+    {
+        $members = [];
+        foreach (ActionMoney::KEYS as $key) {
+            if (is_string($raw[$key] ?? null)) {
+                $members[$key] = $raw[$key];
+            }
+        }
+
+        return $members;
     }
 }
