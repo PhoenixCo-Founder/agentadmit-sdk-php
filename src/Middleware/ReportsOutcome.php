@@ -20,9 +20,8 @@ trait ReportsOutcome
     /**
      * SDK 1.16: every request attribute an agent verification can write.
      * `agentadmit.consent` and `agentadmit.caller_class` are not in it: only
-     * the CallerConsent middleware writes them. It clears them itself, and a
-     * later pass with an agent token keeps them only for the credential they
-     * were decided for ({@see clearForAgentPass()}).
+     * a decision about consent writes them: the CallerConsent middleware, and
+     * a pass inside it for the same agent token ({@see clearForAgentPass()}).
      *
      * @return string[]
      */
@@ -60,13 +59,24 @@ trait ReportsOutcome
     }
 
     /**
-     * SDK 1.16: the request attribute that ties a CallerConsent verdict for
-     * an external agent to the credential it was decided for: the SHA-256 of
-     * that bearer token. Private to the SDK's middlewares.
+     * SDK 1.16: the request attribute that says which agent tokens a
+     * CallerConsent granted and is calling the route for now: a list with
+     * the SHA-256 of each, outermost first (one entry, unless one
+     * CallerConsent runs inside another). CallerConsent alone writes it, and
+     * takes its own entry off when the route returns or throws. Private to
+     * the SDK's middlewares.
      */
     protected static function consentBindingAttribute(): string
     {
         return 'agentadmit.consent_binding';
+    }
+
+    /** @return string[] */
+    protected static function consentBindings(Request $request): array
+    {
+        $bindings = $request->attributes->get(self::consentBindingAttribute());
+
+        return is_array($bindings) ? $bindings : [];
     }
 
     protected static function consentBindingFor(string $token): string
@@ -77,25 +87,55 @@ trait ReportsOutcome
     /**
      * SDK 1.16: the start of every pass of the scope and presence
      * middlewares that carries an agent token, before any app hook and
-     * before verify. The agent attributes of an earlier verification go
-     * ({@see clearAgentVerificationAttributes()}). The caller class and
-     * consent verdict stay only when the CallerConsent middleware decided
-     * them for this same token (the two middlewares stacked on one route);
-     * decided for another credential, or for a caller without an agent
-     * token, they go too, with their binding.
+     * before verify. Everything an earlier verification left goes, the
+     * caller class and the consent verdict too.
+     *
+     * @return bool true inside a CallerConsent that decided for this same
+     *              token. The pass then asks for consent first on its own
+     *              verify call, runs the route only on an explicit grant in
+     *              that answer ({@see consentRefusal()}) and publishes that
+     *              verdict ({@see attachConsentVerdict()}): the owner may have
+     *              switched agent access off since the earlier verify.
      */
-    protected function clearForAgentPass(Request $request, string $token): void
+    protected function clearForAgentPass(Request $request, string $token): bool
     {
-        $binding = $request->attributes->get(self::consentBindingAttribute());
-        $sameCredential = is_string($binding) && hash_equals(self::consentBindingFor($token), $binding);
-
         $this->clearAgentVerificationAttributes($request);
+        $request->attributes->remove('agentadmit.caller_class');
+        $request->attributes->remove('agentadmit.consent');
 
-        if (!$sameCredential) {
-            $request->attributes->remove('agentadmit.caller_class');
-            $request->attributes->remove('agentadmit.consent');
-            $request->attributes->remove(self::consentBindingAttribute());
+        return in_array(self::consentBindingFor($token), self::consentBindings($request), true);
+    }
+
+    /**
+     * SDK 1.16: the refusal of a pass that asked for consent first, or null
+     * when the answer carries an explicit grant. Checked before the scope,
+     * so a caller whose class the owner has denied learns no scope state.
+     */
+    protected function consentRefusal(IntrospectionResult $result): ?Response
+    {
+        $granted = $result->consent['granted'] ?? null;
+        if ($granted === true) {
+            return null;
         }
+        if ($granted === false) {
+            return response()->json([
+                'error' => 'consent_not_granted',
+                'caller_class' => ConsentClient::CALLER_CLASS_EXTERNAL_AGENT,
+                'message' => 'The data owner has not enabled external agent access.',
+            ], 403);
+        }
+
+        return response()->json([
+            'error' => 'consent_unavailable',
+            'error_description' => 'Consent check failed',
+        ], 503);
+    }
+
+    /** SDK 1.16: the verdict of an accepted pass that asked for consent first. */
+    protected function attachConsentVerdict(Request $request, IntrospectionResult $result): void
+    {
+        $request->attributes->set('agentadmit.caller_class', ConsentClient::CALLER_CLASS_EXTERNAL_AGENT);
+        $request->attributes->set('agentadmit.consent', $result->consent);
     }
 
     /**
@@ -105,7 +145,8 @@ trait ReportsOutcome
      * `auth_type`), `auth_type` goes when it says agent, and the caller class
      * and consent verdict go when they are the external-agent ones. A
      * human-session or in-app-AI decision the CallerConsent middleware made
-     * for this request stays.
+     * for this request stays. So does the binding of a CallerConsent that is
+     * calling the route: a later pass with its token still asks for consent.
      */
     protected function clearAgentStateForTokenlessPass(Request $request): void
     {
@@ -117,7 +158,6 @@ trait ReportsOutcome
         if ($request->attributes->get('agentadmit.auth_type') === 'agent') {
             $request->attributes->remove('agentadmit.auth_type');
         }
-        $request->attributes->remove(self::consentBindingAttribute());
         if ($request->attributes->get('agentadmit.caller_class') === ConsentClient::CALLER_CLASS_EXTERNAL_AGENT) {
             $request->attributes->remove('agentadmit.caller_class');
             $request->attributes->remove('agentadmit.consent');
