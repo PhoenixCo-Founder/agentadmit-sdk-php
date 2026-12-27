@@ -102,11 +102,10 @@ trait ConfirmsAction
             $summary = null;
         }
 
-        if (!is_string($summary) || trim($summary) === '') {
-            return [$digest, null];
-        }
+        // Cut first: the whole text of a hook is not copied to look for blanks.
+        $summary = is_string($summary) ? IntrospectionClient::capSummary($summary) : '';
 
-        return [$digest, IntrospectionClient::capSummary($summary)];
+        return [$digest, $summary === '' ? null : $summary];
     }
 
     /**
@@ -231,11 +230,9 @@ trait ConfirmsAction
      * form fields): PHP parses a multipart form itself and leaves no raw
      * bytes, so there would be money without a digest of the payload.
      *
-     * A stream the app gave the request itself must give the same bytes when
-     * the hooks and the handler read it after this: getContent() reads it
-     * once more, and that read can end where the stream pauses. When it gives
-     * other bytes the body is unreadable, because the digest would cover a
-     * payload the handler does not get.
+     * The stream is read this once, also one the app gave the request itself:
+     * the request then holds the bytes read, so the hooks and the handler get the payload
+     * the digest covers whatever another read of that stream would give.
      *
      * @throws RequestBodyException
      */
@@ -253,18 +250,14 @@ trait ConfirmsAction
 
         $body = null;
         try {
-            // Not closed here: when the app gave the request a stream of its
-            // own, this is that same stream and the handler reads it next.
+            // Not closed here: a stream of the app's own is the app's to close.
             $stream = $request->getContent(true);
             if (is_resource($stream)) {
                 $body = self::readStreamUpTo($stream, $max + 1);
-                if (
-                    is_string($body)
-                    && strlen($body) <= $max
-                    && !in_array(stream_get_meta_data($stream)['uri'] ?? '', ['php://input', 'php://temp'], true)
-                    && $request->getContent() !== $body
-                ) {
-                    $body = null;
+                if (is_string($body) && strlen($body) <= $max) {
+                    (function () use ($body): void {
+                        $this->content = $body;
+                    })->call($request);
                 }
             }
         } catch (\Throwable $e) {
