@@ -76,6 +76,9 @@ class RequirePresence
             }
 
             if (!$result->presenceVerified()) {
+                // The route does not run: nothing to report for a shared call.
+                $shared?->settle(null, $outcome);
+
                 return response()->json([
                     'error' => 'presence_required',
                     'error_description' => 'This action requires a connection authorized with human presence verification.',

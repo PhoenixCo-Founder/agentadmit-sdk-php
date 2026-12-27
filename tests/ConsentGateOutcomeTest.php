@@ -366,13 +366,51 @@ namespace AgentAdmit\Tests {
 
         public function testAnotherBodyIsAnotherCall(): void
         {
-            $this->fresh(['agentadmit.confirm_each_time.summaries.pay' => fn () => 'Pay Alex']);
-            $this->run_($this->answer(), $this->consent(self::SCOPE, 'pay'), function (Request $r, \Closure $next) {
-                (new \ReflectionProperty(\Symfony\Component\HttpFoundation\Request::class, 'content'))->setValue($r, 'other');
+            foreach (['Pay Alex', null] as $summary) {
+                foreach (['other', ''] as $body) {
+                    foreach ([RequireScope::class, RequireScopeIfAgent::class] as $gate) {
+                        $this->fresh(['agentadmit.confirm_each_time.summaries.pay' => fn () => $summary]);
+                        $this->run_($this->answer(), $this->consent(self::SCOPE, 'pay'), function (Request $r, \Closure $next) use ($body) {
+                            (new \ReflectionProperty(\Symfony\Component\HttpFoundation\Request::class, 'content'))->setValue($r, $body);
 
-                return $next($r);
-            }, $this->scope(self::SCOPE, 'pay'));
-            $this->assertCount(2, $this->verifies);
+                            return $next($r);
+                        }, $this->scope(self::SCOPE, 'pay', null, $gate));
+                        $this->assertCount(2, $this->verifies);
+                    }
+                }
+            }
+        }
+
+        public function testAStatusChangedAfterwardsIsNotTheOneReported(): void
+        {
+            $this->run_($this->answer(503), $this->consent(self::SCOPE, null, 'report_outcome'),
+                fn (Request $r, \Closure $next) => $next($r)->setStatusCode(200), $this->scope());
+            $this->assertSame(['row-1 unknown 5xx'], $this->outcomes);
+        }
+
+        public function testAPresenceRefusalOfASharedCallIsNotReported(): void
+        {
+            foreach ([null, 'skip_outcome', 'report_outcome'] as $choice) {
+                $this->fresh(['agentadmit.outcome_reporting.enabled' => true]);
+                unset($this->verify['presence']);
+                $this->assertSame(403, $this->run_($this->answer(), $this->consent(), $this->presence($choice))->getStatusCode());
+                $this->assertSame([], $this->outcomes);
+            }
+        }
+
+        public function testARouteThatReturnsNoResponseEndsTheCallToo(): void
+        {
+            foreach ([[], [$this->scope()]] as $inner) {
+                $request = $this->call();
+                try {
+                    $this->consent(self::SCOPE, null, 'report_outcome')($request, fn (Request $r) => $inner === [] ? [] : $inner[0]($r, fn () => []));
+                    $this->fail('accepted');
+                } catch (\TypeError) {
+                }
+                $this->assertFalse($request->attributes->has('agentadmit.consent_binding'));
+                $this->assertNull(\AgentAdmit\Middleware\ConsentedCall::on($request));
+                $this->assertSame([], $this->outcomes);
+            }
         }
 
         public function testWhatWasSentIsComparedNotWhatTheRequestHoldsAfterwards(): void

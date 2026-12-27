@@ -173,10 +173,11 @@ trait ReportsOutcome
         IntrospectionClient $client,
         string $token,
         ?string $scope,
-        array $fields = [null, null, null]
+        array $fields = [null, null, null],
+        bool $bodyChecked = false
     ): ?ConsentedCall {
         $call = ConsentedCall::on($request);
-        if ($call === null || $call->answers($client, $request, $token, $scope, $fields)) {
+        if ($call === null || $call->answers($client, $request, $token, $scope, $fields, $bodyChecked)) {
             return $call;
         }
         $call->end();
@@ -266,7 +267,7 @@ trait ReportsOutcome
 
         $response = $next($request);
         if (self::reportsOutcome($outcome) && $response instanceof Response) {
-            $this->reportOutcomeAfterResponse($client, $result, $response);
+            $this->reportOutcomeAfterResponse($client, $result, $response->getStatusCode());
         }
 
         return $response;
@@ -290,21 +291,21 @@ trait ReportsOutcome
         };
     }
 
-    private function reportOutcomeAfterResponse(IntrospectionClient $client, IntrospectionResult $result, Response $response): void
+    private function reportOutcomeAfterResponse(IntrospectionClient $client, IntrospectionResult $result, int $status): void
     {
         if ($result->auditRowId === null) {
             return;
         }
 
-        $statusClass = self::statusClassFor($response->getStatusCode());
+        $statusClass = self::statusClassFor($status);
         if ($statusClass === null) {
             return;
         }
 
         // SDK 1.16: a server error does not say whether the action happened.
         $outcome = match (true) {
-            $response->getStatusCode() < 400 => IntrospectionClient::OUTCOME_EXECUTED,
-            $response->getStatusCode() < 500 => IntrospectionClient::OUTCOME_FAILED,
+            $status < 400 => IntrospectionClient::OUTCOME_EXECUTED,
+            $status < 500 => IntrospectionClient::OUTCOME_FAILED,
             default => IntrospectionClient::OUTCOME_UNKNOWN,
         };
 

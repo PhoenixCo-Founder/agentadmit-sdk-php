@@ -29,7 +29,7 @@ final class ConsentedCall
     private string $binding;
     private bool $ended = false;
     private bool $settled = false;
-    private ?Response $answer = null;
+    private ?int $status = null;
     /** @var array<?string> the outcome choice of every gate that went by this call */
     private array $choices = [];
 
@@ -81,43 +81,46 @@ final class ConsentedCall
      * Whether a verify call with these values would ask nothing this one did
      * not: the same client, token, method, address and confirmation header,
      * the same scope or none, and of digest, summary and money each the same
-     * or none.
+     * or none. A gate that checks the body has to have found the same one,
+     * an empty body, which has no digest, included.
      *
      * @param array{0: ?string, 1: ?string, 2: ?ActionMoney} $fields
      */
-    public function answers(IntrospectionClient $client, Request $request, string $token, ?string $scope, array $fields): bool
+    public function answers(IntrospectionClient $client, Request $request, string $token, ?string $scope, array $fields, bool $bodyChecked): bool
     {
         return $client === $this->client
             && hash_equals($this->binding, hash('sha256', $token))
             && self::addressOf($request) === $this->address
             && ($scope === null || $scope === '' || $scope === $this->scope)
-            && ($fields[0] === null || $fields[0] === $this->fields[0])
+            && (!$bodyChecked || $fields[0] === $this->fields[0])
             && ($fields[1] === null || $fields[1] === $this->fields[1])
             && ($fields[2] === null || $fields[2]->toVerifyFields() === $this->fields[2]?->toVerifyFields());
     }
 
     /**
-     * The run of the route this call was verified for is over, with $answer
-     * or, when it threw, with null. The first gate to say so, the innermost,
+     * The run of the route this call was verified for is over, with $answer;
+     * anything but a Response (it threw, or the gate refused before it) is no
+     * answer. Its status is read now, before a layer further out changes it.
+     * The first gate to say so, the innermost,
      * saw that very run: a layer further out may have run the route again, on
      * a call with an audit row of its own.
      *
      * @param string|null $outcome the gate's outcome choice for its route
      */
-    public function settle(?Response $answer, ?string $outcome): void
+    public function settle(mixed $answer, ?string $outcome): void
     {
         $this->choices[] = $outcome;
         if (!$this->settled) {
             $this->settled = true;
-            $this->answer = $answer;
+            $this->status = $answer instanceof Response ? $answer->getStatusCode() : null;
         }
         $this->end();
     }
 
-    /** The answer of the run this call was verified for, or null when there is none. */
-    public function answer(): ?Response
+    /** The status the run this call was verified for answered with, or null when there is none. */
+    public function status(): ?int
     {
-        return $this->answer;
+        return $this->status;
     }
 
     /** @return array<?string> */

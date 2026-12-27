@@ -128,7 +128,7 @@ trait ConfirmsAction
     {
         $moneyOption = $this->actionMoneyOption($summaryKey);
         $body = null;
-        if ($moneyOption !== null || $this->actionSummaryHook($summaryKey) !== null) {
+        if ($this->checksActionBody($summaryKey)) {
             $body = $this->boundedActionBody($request, $moneyOption !== null);
         }
 
@@ -159,6 +159,12 @@ trait ConfirmsAction
         }
 
         return [$digest, $summary, $money];
+    }
+
+    /** SDK 1.16: whether this route has a summary hook or a money option, and so a body to digest. */
+    protected function checksActionBody(?string $summaryKey): bool
+    {
+        return $this->actionMoneyOption($summaryKey) !== null || $this->actionSummaryHook($summaryKey) !== null;
     }
 
     /**

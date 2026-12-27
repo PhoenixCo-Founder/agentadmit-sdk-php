@@ -67,7 +67,7 @@ class RequireScopeIfAgent
             [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
             $fields = [$requestDigest, $actionSummary, $actionMoney];
-            $shared = $this->consentedCallFor($request, $this->client, $token, $scope, $fields);
+            $shared = $this->consentedCallFor($request, $this->client, $token, $scope, $fields, $this->checksActionBody($summaryKey));
             $result = $shared?->result ?? $this->verifyAction(
                 $this->client,
                 $token,

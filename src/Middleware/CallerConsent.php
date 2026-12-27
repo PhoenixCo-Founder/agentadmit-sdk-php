@@ -333,8 +333,8 @@ class CallerConsent
             }
             // By the answer of the run this call was verified for, whatever a
             // layer in between made of it.
-            if ($call->answer() !== null && self::reportsSharedOutcome($call->outcomeChoices())) {
-                $this->reportOutcomeAfterResponse($this->introspection, $result, $call->answer());
+            if ($call->status() !== null && self::reportsSharedOutcome($call->outcomeChoices())) {
+                $this->reportOutcomeAfterResponse($this->introspection, $result, $call->status());
             }
         }
     }
