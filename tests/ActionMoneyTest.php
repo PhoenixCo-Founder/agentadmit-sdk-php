@@ -1518,19 +1518,36 @@ namespace AgentAdmit\Tests {
                     return $request;
                 };
 
-                // One read returns nothing before the last chunk: the whole body is read and digested.
-                PausingStream::$script = [$first, '', $rest];
-                [, $ran] = $this->pass(new RequireScope($this->client()), $make());
-                $this->assertTrue($ran, $configKey);
+                // In two pieces: the hook and the handler read the bytes that were digested.
+                PausingStream::$script = [$first, $rest];
+                $read = [];
+                $request = $make();
+                $this->resetConfig([$configKey => function (Request $r) use ($value, &$read) {
+                    $read[] = $r->getContent();
+
+                    return $value;
+                }]);
+                (new RequireScope($this->client()))->handle($request, function (Request $r) use (&$read) {
+                    $read[] = $r->getContent();
+
+                    return new Response('{}');
+                }, 'write:payments', 'pay');
+                $this->assertSame([self::RAW, self::RAW], $read, $configKey);
                 $this->assertSame('sha256:' . hash('sha256', self::RAW), Http::recorded()[0][0]->data()['request_digest']);
 
-                // No progress before the end: unreadable, never a shorter body.
-                PausingStream::$script = [$first, '', '', $rest];
-                [$response, $ran] = $this->pass(new RequireScope($this->client()), $make());
-                $this->assertFalse($ran, $configKey);
-                $this->assertSame($status, $response->getStatusCode());
-                $this->assertSame($code, $this->json($response)['error']);
-                $this->assertCount(0, Http::recorded());
+                foreach ([
+                    // The SDK's own read gets past this pause, the handler's getContent() would end at it.
+                    'a pause the handler would stop at' => [$first, '', $rest],
+                    // No progress before the end: unreadable, never a shorter body.
+                    'a pause this read stops at' => [$first, '', '', $rest],
+                ] as $name => $script) {
+                    PausingStream::$script = $script;
+                    [$response, $ran] = $this->pass(new RequireScope($this->client()), $make());
+                    $this->assertFalse($ran, "$configKey: $name");
+                    $this->assertSame($status, $response->getStatusCode());
+                    $this->assertSame($code, $this->json($response)['error']);
+                    $this->assertCount(0, Http::recorded());
+                }
             }
         }
 
@@ -1574,7 +1591,11 @@ namespace AgentAdmit\Tests {
 
             // A ninth argument given to verify() is not money: PHP drops it, and nothing is sent as money.
             $this->fakeVerify($this->active());
-            $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST');
+            $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, null, ['amount' => '50.00', 'currency' => 'USD']);
+            $this->assertSame(
+                ['endpoint', 'method', 'scope_used', 'token'],
+                collect(Http::recorded()[0][0]->data())->keys()->sort()->values()->all()
+            );
             $this->assertSame(8, (new \ReflectionMethod(IntrospectionClient::class, 'verify'))->getNumberOfParameters());
         }
 
@@ -1618,15 +1639,15 @@ namespace AgentAdmit\Tests {
 
         public function testASummaryOfSeveralMegabytesCostsNoMoreThanAShortOne(): void
         {
-            foreach ([str_repeat('a', 9 * 1024 * 1024), str_repeat('é', 3 * 1024 * 1024)] as $big) {
+            foreach ([str_repeat('a', 9 * 1024 * 1024), str_repeat('é', 3 * 1024 * 1024), ' ' . str_repeat('a', 9 * 1024 * 1024) . ' '] as $big) {
                 memory_reset_peak_usage();
                 $before = memory_get_usage();
 
                 $cut = IntrospectionClient::capSummary($big);
 
-                // One copy of the text at most (none is made here); never a value per character.
-                $this->assertLessThan(strlen($big) + 1024 * 1024, memory_get_peak_usage() - $before);
-                $this->assertSame(200, strlen($cut) / ($big[0] === 'a' ? 1 : 2));
+                // No copy of the text and no value per character.
+                $this->assertLessThan(1024 * 1024, memory_get_peak_usage() - $before);
+                $this->assertSame(200, mb_strlen($cut, 'UTF-8'));
             }
         }
 

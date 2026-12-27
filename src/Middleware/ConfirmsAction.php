@@ -231,6 +231,12 @@ trait ConfirmsAction
      * form fields): PHP parses a multipart form itself and leaves no raw
      * bytes, so there would be money without a digest of the payload.
      *
+     * A stream the app gave the request itself must give the same bytes when
+     * the hooks and the handler read it after this: getContent() reads it
+     * once more, and that read can end where the stream pauses. When it gives
+     * other bytes the body is unreadable, because the digest would cover a
+     * payload the handler does not get.
+     *
      * @throws RequestBodyException
      */
     protected function boundedActionBody(Request $request, bool $moneyRoute): string
@@ -252,6 +258,14 @@ trait ConfirmsAction
             $stream = $request->getContent(true);
             if (is_resource($stream)) {
                 $body = self::readStreamUpTo($stream, $max + 1);
+                if (
+                    is_string($body)
+                    && strlen($body) <= $max
+                    && !in_array(stream_get_meta_data($stream)['uri'] ?? '', ['php://input', 'php://temp'], true)
+                    && $request->getContent() !== $body
+                ) {
+                    $body = null;
+                }
             }
         } catch (\Throwable $e) {
             $body = null;

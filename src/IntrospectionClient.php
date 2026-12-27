@@ -178,13 +178,11 @@ class IntrospectionClient
      */
     public static function capSummary(string $summary): string
     {
-        $summary = trim($summary);
+        // The trim() characters, skipped by index: trim() would copy the text.
+        $start = strspn($summary, " \n\r\t\v\0");
         $length = strlen($summary);
-        if ($length <= self::MAX_SUMMARY_LENGTH) {
-            return $summary;
-        }
 
-        $end = 0;
+        $end = $start;
         $units = 0;
         while ($end < $length) {
             $lead = ord($summary[$end]);
@@ -196,9 +194,9 @@ class IntrospectionClient
             $end += $bytes;
         }
 
-        $kept = substr($summary, 0, $end);
+        $kept = substr($summary, $start, $end - $start);
         if (preg_match('//u', $kept) !== 1) {
-            $kept = substr($summary, 0, self::MAX_SUMMARY_LENGTH);
+            $kept = substr($summary, $start, self::MAX_SUMMARY_LENGTH);
         }
 
         return rtrim($kept);
