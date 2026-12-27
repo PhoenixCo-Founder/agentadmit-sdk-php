@@ -17,7 +17,10 @@ use Symfony\Component\HttpFoundation\Response;
  *
  * SDK 1.16: the last middleware parameter decides per route, whatever the
  * app-wide `agentadmit.outcome_reporting.enabled` says: `report_outcome` or
- * `skip_outcome`. Left out, the app-wide switch decides.
+ * `skip_outcome`. Left out, the app-wide switch decides. When several gates
+ * of a route go by one verify call, that call has one report: none when any
+ * of them says `skip_outcome`, otherwise one when any says `report_outcome`
+ * or the app-wide switch is on.
  */
 trait ReportsOutcome
 {
@@ -251,17 +254,18 @@ trait ReportsOutcome
         ?string $outcome = null,
         ?ConsentedCall $shared = null
     ): Response {
-        // On the way out a shared row is the innermost reporting middleware's:
-        // that one saw the answer of this very call. It takes the row also
-        // when the route threw and nothing is reported.
-        try {
-            $response = $next($request);
-        } finally {
-            $shared?->end();
-            $reports = self::reportsOutcome($outcome) && ($shared === null || $shared->claimReport());
+        if ($shared !== null) {
+            // CallerConsent, whose call it is, reports it.
+            $response = null;
+            try {
+                return $response = $next($request);
+            } finally {
+                $shared->settle($response, $outcome);
+            }
         }
 
-        if ($reports && $response instanceof Response) {
+        $response = $next($request);
+        if (self::reportsOutcome($outcome) && $response instanceof Response) {
             $this->reportOutcomeAfterResponse($client, $result, $response);
         }
 

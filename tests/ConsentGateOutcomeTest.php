@@ -93,6 +93,7 @@ namespace AgentAdmit\Tests {
             Http::fake(function ($request, $options) {
                 if (str_ends_with($request->url(), '/consent/check')) {
                     $this->checks[] = $request->data();
+                    $this->assertFalse($options['allow_redirects']);
 
                     return Http::response($this->group, $this->groupStatus);
                 }
@@ -318,12 +319,16 @@ namespace AgentAdmit\Tests {
 
         public function testTheSameSummaryAndMoneyAreOneCallAnotherIsNot(): void
         {
-            $money = fn () => ['amount' => '1.00', 'currency' => 'USD'];
-            foreach ([['pay', 'pay', 1], ['pay', null, 1], [null, 'pay', 2], ['pay', 'other', 2], ['pay', 'more', 2]] as [$outer, $inner, $verifies]) {
+            $money = fn () => ['amount' => '1.00', 'currency' => 'USD', 'payee' => '123'];
+            foreach ([['pay', 'pay', 1], ['pay', null, 1], ['pay', 'words', 1], ['pay', 'zeros', 2], ['words', 'pay', 2], [null, 'pay', 2], ['pay', 'other', 2], ['pay', 'more', 2]] as [$outer, $inner, $verifies]) {
                 $this->fresh([
                     'agentadmit.confirm_each_time.summaries.pay' => fn () => 'Pay Alex',
                     'agentadmit.confirm_each_time.summaries.other' => fn () => 'Pay Sam',
                     'agentadmit.confirm_each_time.summaries.more' => fn () => 'Pay Alex',
+                    'agentadmit.confirm_each_time.summaries.words' => fn () => 'Pay Alex',
+                    'agentadmit.confirm_each_time.summaries.zeros' => fn () => 'Pay Alex',
+                    // Equal to PHP's ==, not to a reader.
+                    'agentadmit.confirm_each_time.money.zeros' => fn () => ['amount' => '1.00', 'currency' => 'USD', 'payee' => '00123'],
                     'agentadmit.confirm_each_time.money.pay' => $money,
                     'agentadmit.confirm_each_time.money.other' => $money,
                     'agentadmit.confirm_each_time.money.more' => fn () => ['amount' => '2.00', 'currency' => 'USD'],
@@ -356,6 +361,48 @@ namespace AgentAdmit\Tests {
                 };
                 $this->run_($this->answer(), $consent, $change, $this->scope());
                 $this->assertCount($difference === 'nothing' ? 1 : 2, $this->verifies, $difference);
+            }
+        }
+
+        public function testWhatWasSentIsComparedNotWhatTheRequestHoldsAfterwards(): void
+        {
+            foreach (['method', 'attestation'] as $change) {
+                $this->fresh();
+                $request = $this->call();
+                $this->client = new class($request, $change) extends IntrospectionClient {
+                    private bool $changed = false;
+
+                    public function __construct(private Request $request, private string $change)
+                    {
+                        parent::__construct(['api_key' => 'aa_test_dummy', 'api_url' => 'http://127.0.0.1:3003']);
+                    }
+
+                    public function verify(string $token, ?string $scopeUsed = null, ?string $endpoint = null, ?string $method = null, bool $consentFirst = false, ?string $actionAttestationId = null, ?string $requestDigest = null, ?string $actionSummary = null): \AgentAdmit\IntrospectionResult
+                    {
+                        $result = parent::verify(...func_get_args());
+                        if (!$this->changed) {
+                            $this->changed = true;
+                            $this->change === 'method' ? $this->request->setMethod('DELETE')
+                                : $this->request->headers->set('X-AgentAdmit-Action-Attestation', 'att_1');
+                        }
+
+                        return $result;
+                    }
+                };
+                $this->send($request, $this->answer(), $this->consent(), $this->scope());
+                $this->assertCount(2, $this->verifies, $change);
+            }
+        }
+
+        public function testAnExplicitChoiceOfAnyGateComesBeforeTheAppWideSwitch(): void
+        {
+            foreach ([false, true] as $appWide) {
+                foreach ([['skip_outcome', null, 0], [null, 'skip_outcome', 0], ['skip_outcome', 'report_outcome', 0],
+                    ['report_outcome', 'skip_outcome', 0], [null, 'report_outcome', 1], ['report_outcome', null, 1], [null, null, (int) $appWide]] as [$outer, $inner, $reports]) {
+                    $this->fresh(['agentadmit.outcome_reporting.enabled' => $appWide]);
+                    $this->run_($this->answer(), $this->consent(self::SCOPE, null, $outer), $this->scope(self::SCOPE, null, $inner));
+                    $this->assertCount($reports, $this->outcomes, json_encode([$appWide, $outer, $inner]));
+                }
             }
         }
 
@@ -396,14 +443,14 @@ namespace AgentAdmit\Tests {
                 }, $this->consent(self::SCOPE, null, 'report_outcome'), $retry, $this->scope(self::SCOPE, null, $inner));
                 $this->assertSame(200, $response->getStatusCode());
                 $this->assertCount(2, $this->verifies);
-                $this->assertSame($inner ? ['row-1 unknown 5xx', 'row-2 executed 2xx'] : ['row-1 executed 2xx'], $this->outcomes);
+                $this->assertSame($inner ? ['row-2 executed 2xx', 'row-1 unknown 5xx'] : ['row-1 unknown 5xx'], $this->outcomes);
             }
         }
 
         public function testAReporterOutsideTheRetryLeavesTheRowToTheOneInside(): void
         {
             $outcome = 'report_outcome';
-            foreach (['answers' => ['row-1 unknown 5xx', 'row-2 executed 2xx'], 'throws' => ['row-2 executed 2xx']] as $first => $expected) {
+            foreach (['answers' => ['row-2 executed 2xx', 'row-1 unknown 5xx'], 'throws' => ['row-2 executed 2xx']] as $first => $expected) {
                 foreach ([false, true] as $reporterBetween) {
                     $this->fresh();
                     $attempts = 0;

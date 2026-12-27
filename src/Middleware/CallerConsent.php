@@ -206,6 +206,7 @@ class CallerConsent
             // SDK 1.16: the action money option and the body limit.
             [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
+            $address = ConsentedCall::addressOf($request);
             // Declare the exact exercised scope in the same hosted round trip.
             // consent_first guarantees a denied caller class cannot learn
             // scope state before this middleware returns its consent 403.
@@ -312,31 +313,37 @@ class CallerConsent
         // very answer instead ({@see consentedCallFor()}).
         $call = new ConsentedCall(
             $this->introspection,
-            $request,
+            $address,
             $token,
             $scope,
             [$requestDigest, $actionSummary, $actionMoney],
             $result,
             $verdict
         );
+        $response = null;
         try {
-            $response = $call->during($request, $next);
+            return $response = $call->during($request, $next);
         } finally {
+            $call->settle($response, $outcome);
             // Back to what a CallerConsent further out had written, if any.
             if ($outer === []) {
                 $request->attributes->remove(self::consentBindingAttribute());
             } else {
                 $request->attributes->set(self::consentBindingAttribute(), $outer);
             }
+            // By the answer of the run this call was verified for, whatever a
+            // layer in between made of it.
+            if ($call->answer() !== null && self::reportsSharedOutcome($call->outcomeChoices())) {
+                $this->reportOutcomeAfterResponse($this->introspection, $result, $call->answer());
+            }
         }
+    }
 
-        // Asked for after the route returned: a middleware further in that
-        // reports this row saw the answer of this very call.
-        if ($response instanceof Response && self::reportsOutcome($outcome) && $call->claimReport()) {
-            $this->reportOutcomeAfterResponse($this->introspection, $result, $response);
-        }
-
-        return $response;
+    /** @param array<?string> $choices */
+    private static function reportsSharedOutcome(array $choices): bool
+    {
+        return !in_array('skip_outcome', $choices, true)
+            && (in_array('report_outcome', $choices, true) || self::reportsOutcome(null));
     }
 
     /** The configured consent group, or null when none is named. */

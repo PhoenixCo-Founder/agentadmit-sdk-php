@@ -67,6 +67,7 @@ class ConsentClient
 
         try {
             $response = Http::timeout(10)
+                ->withoutRedirecting()
                 ->withHeaders($this->authHeaders())
                 ->post($this->apiUrl('/api/v1/consent/check'), $body);
 
