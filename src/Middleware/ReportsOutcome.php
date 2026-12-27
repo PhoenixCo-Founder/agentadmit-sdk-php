@@ -59,14 +59,24 @@ trait ReportsOutcome
     }
 
     /**
-     * SDK 1.16: the request attribute that says a CallerConsent granted an
-     * external agent and is calling the route now: the SHA-256 of the bearer
-     * token it decided for. CallerConsent alone writes and removes it.
-     * Private to the SDK's middlewares.
+     * SDK 1.16: the request attribute that says which agent tokens a
+     * CallerConsent granted and is calling the route for now: a list with
+     * the SHA-256 of each, outermost first (one entry, unless one
+     * CallerConsent runs inside another). CallerConsent alone writes it, and
+     * takes its own entry off when the route returns or throws. Private to
+     * the SDK's middlewares.
      */
     protected static function consentBindingAttribute(): string
     {
         return 'agentadmit.consent_binding';
+    }
+
+    /** @return string[] */
+    protected static function consentBindings(Request $request): array
+    {
+        $bindings = $request->attributes->get(self::consentBindingAttribute());
+
+        return is_array($bindings) ? $bindings : [];
     }
 
     protected static function consentBindingFor(string $token): string
@@ -93,9 +103,7 @@ trait ReportsOutcome
         $request->attributes->remove('agentadmit.caller_class');
         $request->attributes->remove('agentadmit.consent');
 
-        $binding = $request->attributes->get(self::consentBindingAttribute());
-
-        return is_string($binding) && hash_equals(self::consentBindingFor($token), $binding);
+        return in_array(self::consentBindingFor($token), self::consentBindings($request), true);
     }
 
     /**

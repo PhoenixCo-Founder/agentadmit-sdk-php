@@ -112,10 +112,11 @@ class CallerConsent
         // SDK 1.16: this middleware decides for every caller class, so it
         // starts from a request that holds nothing of an earlier decision:
         // cleared before classifyCaller() runs the app's classify_non_agent.
+        // The tokens of a CallerConsent further out that is still calling the
+        // route are no decision of this pass and stay.
         $this->clearAgentVerificationAttributes($request);
         $request->attributes->remove('agentadmit.consent');
         $request->attributes->remove('agentadmit.caller_class');
-        $request->attributes->remove(self::consentBindingAttribute());
 
         $callerClass = $this->classifyCaller($request);
         $request->attributes->set('agentadmit.caller_class', $callerClass);
@@ -267,11 +268,17 @@ class CallerConsent
         // SDK 1.16: while the route runs, every AgentAdmit middleware further
         // in that sees the token verified here asks for consent on its own
         // verify call ({@see clearForAgentPass()}).
-        $request->attributes->set(self::consentBindingAttribute(), self::consentBindingFor($token));
+        $outer = self::consentBindings($request);
+        $request->attributes->set(self::consentBindingAttribute(), [...$outer, self::consentBindingFor($token)]);
         try {
             return $this->withOutcomeReport($request, $next, $this->introspection, $result);
         } finally {
-            $request->attributes->remove(self::consentBindingAttribute());
+            // Back to what a CallerConsent further out had written, if any.
+            if ($outer === []) {
+                $request->attributes->remove(self::consentBindingAttribute());
+            } else {
+                $request->attributes->set(self::consentBindingAttribute(), $outer);
+            }
         }
     }
 

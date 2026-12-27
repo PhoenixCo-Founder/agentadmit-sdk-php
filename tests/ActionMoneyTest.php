@@ -1222,13 +1222,62 @@ namespace AgentAdmit\Tests {
                 });
             }
 
-            // CallerConsent starts from a request without a binding of an earlier decision.
-            $this->resetConfig();
-            $request = Request::create('/api/payments', 'POST');
-            $request->attributes->set('agentadmit.consent_binding', hash('sha256', 'ag_at_dummy'));
-            [, $ran] = $this->pass($this->gates()[2], $request, null, null);
-            $this->assertTrue($ran);
-            $this->assertSame(['agentadmit.auth_type', 'agentadmit.caller_class'], $this->agentAttributeNames($request));
+        }
+
+        public function testAGateAfterANestedCallerConsentStillAsksForConsent(): void
+        {
+            $grant = $this->active(['presence' => ['verified' => true]]);
+            $denial = ['consent' => ['granted' => false]] + $grant;
+            // What a CallerConsent run inside the outer one does before it is over.
+            $nested = [
+                'accepted' => ['ag_at_dummy', $grant],
+                'accepted, its route throws' => ['ag_at_dummy', $grant],
+                'denied' => ['ag_at_dummy', $denial],
+                'refused by the service' => ['ag_at_dummy', ['active' => false, 'error' => 'token_revoked']],
+                'for another agent token' => ['ag_at_other', $grant],
+                'for a human session' => ['session_jwt', null],
+            ];
+            foreach ($this->agentGates() as $gate) {
+                foreach ($nested as $name => [$token, $answer]) {
+                    $label = get_class($gate) . ' ' . $name;
+                    $this->resetConfig();
+                    Http::swap(new Factory());
+                    $sequence = Http::fakeSequence('*')->push($grant, 200);
+                    if ($answer !== null) {
+                        $sequence->push($answer, 200);
+                    }
+                    $sequence->push($denial, 200)->push($denial, 200);
+                    $request = $this->agentRequest();
+
+                    $this->insideConsent($request, function (Request $r) use ($gate, $name, $token, $label): void {
+                        $original = function () use ($gate, $r, $label): void {
+                            $r->headers->set('Authorization', 'Bearer ag_at_dummy');
+                            [$response, $ran] = $this->pass($gate, $r, 'write:payments', null);
+                            $this->assertFalse($ran, $label);
+                            $this->assertSame('consent_not_granted', $this->json($response)['error'], $label);
+                            $this->assertFalse($r->attributes->has('agentadmit.consent'), $label);
+                        };
+                        $r->headers->set('Authorization', 'Bearer ' . $token);
+                        try {
+                            $this->gates()[2]->handle($r, function () use ($name, $original): JsonResponse {
+                                if ($name === 'accepted, its route throws') {
+                                    throw new \LogicException('from the route');
+                                }
+                                // The outer token, inside the nested one.
+                                if ($name !== 'accepted') {
+                                    $original();
+                                }
+
+                                return new JsonResponse(['ok' => true]);
+                            });
+                        } catch (\LogicException) {
+                        }
+                        $original();
+                    });
+
+                    $this->assertFalse($request->attributes->has('agentadmit.consent_binding'), $label);
+                }
+            }
         }
 
         /** Run $inside while a CallerConsent that granted ag_at_dummy is calling the route. */
@@ -1609,7 +1658,7 @@ namespace AgentAdmit\Tests {
 
                 $this->assertSame('ag_at_dummy', $client->calls[0][0], $who);
                 $this->assertSame('ag_at_dummy', Http::recorded()[0][0]->data()['token'], $who);
-                $this->assertSame(hash('sha256', 'ag_at_dummy'), $binding, $who);
+                $this->assertSame([hash('sha256', 'ag_at_dummy')], $binding, $who);
 
                 // The next gate reads the replacement: the verdict was not decided for it.
                 $this->resetConfig();
