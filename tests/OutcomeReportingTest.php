@@ -137,6 +137,22 @@ namespace AgentAdmit\Tests {
             $this->assertNull($result->consumedReceipt);
         }
 
+        public function testAnUnreadableReceiptIsAFailedReport(): void
+        {
+            foreach (['', '<html>', '{"outcome_row_id":"o', 'null', '"x"'] as $body) {
+                Http::swap(new Factory());
+                Http::fake(['*' => Http::response($body, 201)]);
+                try {
+                    $this->client()->reportOutcome('audit_123', 'executed', '2xx');
+                    $this->fail('taken for a receipt: ' . $body);
+                } catch (AgentAdmitException $e) {
+                    $this->assertStringContainsString('201', $e->getMessage());
+                    $this->assertStringContainsString('may have been stored', $e->getMessage());
+                }
+                Http::assertSentCount(1);
+            }
+        }
+
         public function testReportOutcomePostsExactBody(): void
         {
             Http::fake([

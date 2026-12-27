@@ -651,7 +651,10 @@ class IntrospectionClient
         }
 
         $data = $response->json();
-        return is_array($data) ? $data : [];
+        if (!is_array($data)) {
+            throw new AgentAdmitException('Outcome service returned ' . $status . ' with an unreadable receipt; the report may have been stored', 502);
+        }
+        return $data;
     }
 
     // -------------------------------------------------------------------------
