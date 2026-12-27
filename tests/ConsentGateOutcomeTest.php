@@ -414,6 +414,29 @@ namespace AgentAdmit\Tests {
             $this->assertCount(3, $this->verifies, 'the outer call ended when the inner gate verified');
         }
 
+        public function testANestedConsentGateLeavesTheOuterBindingAlone(): void
+        {
+            $bindings = fn (Request $r) => $r->attributes->get('agentadmit.consent_binding');
+            $one = hash('sha256', 'ag_at_one');
+            $this->run_(function (Request $r) use ($bindings, $one) {
+                $this->send($r, function (Request $q) use ($bindings, $one) {
+                    $this->assertSame([$one, $one], $bindings($q));
+
+                    return new JsonResponse([]);
+                }, $this->consent());
+                $this->assertSame([$one], $bindings($r));
+                $r->headers->set('Authorization', 'Bearer ag_at_two');
+                try {
+                    $this->send($r, fn () => throw new \RuntimeException('x'), $this->consent());
+                    $this->fail('swallowed');
+                } catch (\RuntimeException) {
+                }
+                $this->assertSame([$one], $bindings($r));
+
+                return new JsonResponse([]);
+            }, $this->consent());
+        }
+
         public function testWhatTheRouteThrowsIsTheAppsOwn(): void
         {
             foreach ([$this->scope(), $this->scope(self::SCOPE, null, null, RequireScopeIfAgent::class), $this->presence()] as $gate) {
