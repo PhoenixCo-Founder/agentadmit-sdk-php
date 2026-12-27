@@ -60,8 +60,10 @@ return [
 
     // Optional post-handler outcome reporting. When enabled, the Laravel
     // AgentAdmit middlewares append an outcome row only after your route
-    // returns a response. HTTP <400 maps to executed; HTTP >=400 maps to
-    // failed. Aborted requests and missing responses are not reported, and
+    // returns a response. HTTP <400 maps to executed, 400-499 to failed and,
+    // since 1.16, 500-599 to unknown: a server error does not say whether the
+    // action happened. A route decides for itself with the middleware's last
+    // parameter, report_outcome or skip_outcome (1.16). Aborted requests and missing responses are not reported, and
     // reporting failures are logged without replacing your app response.
     'outcome_reporting' => [
         'enabled' => (bool) env('AGENTADMIT_OUTCOME_REPORTING', false),

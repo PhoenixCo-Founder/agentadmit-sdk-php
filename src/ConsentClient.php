@@ -104,7 +104,7 @@ class ConsentClient
 
     private function checkStatus($response, string $operation): void
     {
-        if ($response->failed()) {
+        if (!$response->successful()) {
             $status = $response->status();
             Log::error("AgentAdmit {$operation} failed with status {$status}: " . $response->body());
             throw new AgentAdmitException("{$operation} failed with HTTP {$status}", $status);

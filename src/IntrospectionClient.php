@@ -630,6 +630,7 @@ class IntrospectionClient
 
         try {
             $response = Http::timeout(5)
+                ->withoutRedirecting()
                 ->withHeaders([
                     'Authorization' => 'Bearer ' . ($this->config['api_key'] ?? ''),
                     'Content-Type' => 'application/json',

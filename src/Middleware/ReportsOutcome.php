@@ -14,6 +14,10 @@ use Symfony\Component\HttpFoundation\Response;
  *
  * The report is sent only after the downstream app returns a Response, and
  * failures are logged without replacing that app response.
+ *
+ * SDK 1.16: the last middleware parameter decides per route, whatever the
+ * app-wide `agentadmit.outcome_reporting.enabled` says: `report_outcome` or
+ * `skip_outcome`. Left out, the app-wide switch decides.
  */
 trait ReportsOutcome
 {
@@ -131,11 +135,57 @@ trait ReportsOutcome
         ], 503);
     }
 
+    /**
+     * SDK 1.16: the agent token of this request, or null when it carries
+     * none. The scheme is read without regard to case, and any number of
+     * spaces or tabs may stand around the token.
+     */
+    protected static function agentTokenOf(Request $request): ?string
+    {
+        $prefix = (string) config('agentadmit.token_prefix_access', 'ag_at_');
+        $token = trim((string) $request->bearerToken());
+        if ($token !== '' && str_starts_with($token, $prefix)) {
+            return $token;
+        }
+
+        $header = $request->headers->get('Authorization');
+        if (is_string($header) && preg_match('/^\s*bearer[ \t]+(\S+)\s*$/i', $header, $match) === 1
+            && str_starts_with($match[1], $prefix)) {
+            return $match[1];
+        }
+
+        return null;
+    }
+
+    /**
+     * SDK 1.16: the running call of a CallerConsent further out when this
+     * pass would ask the hosted service nothing new, otherwise null. A pass
+     * that verifies for itself ends that call: its own answer is the newer
+     * one, and nothing further in goes by the older.
+     *
+     * @param array{0: ?string, 1: ?string, 2: ?\AgentAdmit\ActionMoney} $fields
+     */
+    protected function consentedCallFor(
+        Request $request,
+        IntrospectionClient $client,
+        string $token,
+        ?string $scope,
+        array $fields = [null, null, null]
+    ): ?ConsentedCall {
+        $call = ConsentedCall::on($request);
+        if ($call === null || $call->answers($client, $request, $token, $scope, $fields)) {
+            return $call;
+        }
+        $call->end();
+
+        return null;
+    }
+
     /** SDK 1.16: the verdict of an accepted pass that asked for consent first. */
-    protected function attachConsentVerdict(Request $request, IntrospectionResult $result): void
+    protected function attachConsentVerdict(Request $request, array $verdict): void
     {
         $request->attributes->set('agentadmit.caller_class', ConsentClient::CALLER_CLASS_EXTERNAL_AGENT);
-        $request->attributes->set('agentadmit.consent', $result->consent);
+        $request->attributes->set('agentadmit.consent', $verdict);
     }
 
     /**
@@ -188,25 +238,55 @@ trait ReportsOutcome
         }
     }
 
-    protected function withOutcomeReport(Request $request, \Closure $next, IntrospectionClient $client, IntrospectionResult $result): Response
-    {
-        $response = $next($request);
-
-        if (!$response instanceof Response) {
-            return $response;
+    /**
+     * @param string|null        $outcome the route's choice, see {@see reportsOutcome()}
+     * @param ConsentedCall|null $shared  the call this middleware goes by
+     *                                    instead of a verify call of its own
+     */
+    protected function withOutcomeReport(
+        Request $request,
+        \Closure $next,
+        IntrospectionClient $client,
+        IntrospectionResult $result,
+        ?string $outcome = null,
+        ?ConsentedCall $shared = null
+    ): Response {
+        // A shared row is this middleware's to report from here on, also when
+        // the route throws and nothing is reported.
+        $reports = self::reportsOutcome($outcome) && ($shared === null || $shared->claimReport());
+        try {
+            $response = $next($request);
+        } finally {
+            $shared?->end();
         }
 
-        $this->reportOutcomeAfterResponse($client, $result, $response);
+        if ($reports && $response instanceof Response) {
+            $this->reportOutcomeAfterResponse($client, $result, $response);
+        }
 
         return $response;
     }
 
+    /**
+     * SDK 1.16: whether this route reports its outcome.
+     *
+     * @throws \InvalidArgumentException for any other value: a misspelled
+     *                                   choice must not pass for "no report"
+     */
+    protected static function reportsOutcome(?string $outcome): bool
+    {
+        return match ($outcome) {
+            null, '' => config('agentadmit.outcome_reporting.enabled', false) === true,
+            'report_outcome' => true,
+            'skip_outcome' => false,
+            default => throw new \InvalidArgumentException(
+                'The AgentAdmit outcome parameter must be report_outcome or skip_outcome.'
+            ),
+        };
+    }
+
     private function reportOutcomeAfterResponse(IntrospectionClient $client, IntrospectionResult $result, Response $response): void
     {
-        if (config('agentadmit.outcome_reporting.enabled', false) !== true) {
-            return;
-        }
-
         if ($result->auditRowId === null) {
             return;
         }
@@ -216,9 +296,12 @@ trait ReportsOutcome
             return;
         }
 
-        $outcome = $response->getStatusCode() < 400
-            ? IntrospectionClient::OUTCOME_EXECUTED
-            : IntrospectionClient::OUTCOME_FAILED;
+        // SDK 1.16: a server error does not say whether the action happened.
+        $outcome = match (true) {
+            $response->getStatusCode() < 400 => IntrospectionClient::OUTCOME_EXECUTED,
+            $response->getStatusCode() < 500 => IntrospectionClient::OUTCOME_FAILED,
+            default => IntrospectionClient::OUTCOME_UNKNOWN,
+        };
 
         try {
             $client->reportOutcome($result->auditRowId, $outcome, $statusClass);
