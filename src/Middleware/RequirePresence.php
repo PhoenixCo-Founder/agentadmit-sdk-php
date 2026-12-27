@@ -46,9 +46,10 @@ class RequirePresence
             ], 401);
         }
 
-        // SDK 1.16: nothing of an earlier verification stays on the request
-        // (a CallerConsent verdict only when decided for this same token).
-        $this->clearForAgentPass($request, $token);
+        // SDK 1.16: nothing of an earlier verification stays on the request.
+        // Inside a CallerConsent that decided for this same token, consent is
+        // asked for first and decided on this answer.
+        $insideConsent = $this->clearForAgentPass($request, $token);
 
         try {
             // SDK 1.10: a presence gate enforces no single scope, so
@@ -60,12 +61,16 @@ class RequirePresence
                 null,
                 $request->getPathInfo(),
                 $request->method(),
-                false,
+                $insideConsent,
                 // SDK 1.11: a presence gate declares no scope and no action
                 // summary, but the agent's attestation header still rides
                 // along so a confirmed retry is recognized here too.
                 $this->actionAttestationId($request)
             );
+
+            if ($insideConsent && ($refusal = $this->consentRefusal($result)) !== null) {
+                return $refusal;
+            }
 
             if (!$result->presenceVerified()) {
                 return response()->json([
@@ -75,6 +80,9 @@ class RequirePresence
             }
 
             $this->attachAgentAdmitAttributes($request, $result);
+            if ($insideConsent) {
+                $this->attachConsentVerdict($request, $result);
+            }
 
             return $this->withOutcomeReport($request, $next, $this->client, $result);
 

@@ -1141,7 +1141,7 @@ namespace AgentAdmit\Tests {
             Http::fake(['*' => Http::response($body, 200)]);
         }
 
-        public function testAConsentVerdictStaysOnlyWithTheCredentialItWasDecidedFor(): void
+        public function testAnEarlierConsentVerdictDoesNotStayForAnotherCredential(): void
         {
             $pair = ['agentadmit.consent', 'agentadmit.caller_class', 'agentadmit.consent_binding'];
 
@@ -1157,7 +1157,6 @@ namespace AgentAdmit\Tests {
                     $this->assertTrue($ran, $label);
                     $this->assertSame(['granted' => true], $request->attributes->get('agentadmit.consent'));
                     $this->assertSame(ConsentClient::CALLER_CLASS_EXTERNAL_AGENT, $request->attributes->get('agentadmit.caller_class'));
-                    $this->assertSame(hash('sha256', 'ag_at_dummy'), $request->attributes->get('agentadmit.consent_binding'));
 
                     // The same Request object with another agent credential.
                     $request->headers->set('Authorization', 'Bearer ag_at_other');
@@ -1203,26 +1202,24 @@ namespace AgentAdmit\Tests {
             }
         }
 
-        public function testTheVerdictStaysForTheSameCredentialAndGoesWithIt(): void
+        public function testTheVerdictOfTheLastPassGoesWithTheCredential(): void
         {
             foreach ($this->agentGates() as $gate) {
                 // CallerConsent and a second gate stacked on one route, one credential.
                 $this->resetConfig();
                 $this->fakeVerify($this->active(['presence' => ['verified' => true]]));
-                $request = $this->agentRequest();
-                $this->pass($this->gates()[2], $request);
+                $this->insideConsent($this->agentRequest(), function (Request $request) use ($gate): void {
+                    [, $ran] = $this->pass($gate, $request);
 
-                [, $ran] = $this->pass($gate, $request);
+                    $this->assertTrue($ran, get_class($gate));
+                    $this->assertSame(['granted' => true], $request->attributes->get('agentadmit.consent'));
+                    $this->assertSame(ConsentClient::CALLER_CLASS_EXTERNAL_AGENT, $request->attributes->get('agentadmit.caller_class'));
 
-                $this->assertTrue($ran, get_class($gate));
-                $this->assertSame(['granted' => true], $request->attributes->get('agentadmit.consent'));
-                $this->assertSame(ConsentClient::CALLER_CLASS_EXTERNAL_AGENT, $request->attributes->get('agentadmit.caller_class'));
-                $this->assertSame(hash('sha256', 'ag_at_dummy'), $request->attributes->get('agentadmit.consent_binding'));
-
-                // The credential is gone: so is everything decided for it.
-                $request->headers->remove('Authorization');
-                $this->pass($gate, $request);
-                $this->assertSame([], $this->agentAttributeNames($request), get_class($gate));
+                    // The credential is gone: so is everything decided for it.
+                    $request->headers->remove('Authorization');
+                    $this->pass($gate, $request);
+                    $this->assertSame(['agentadmit.consent_binding'], $this->agentAttributeNames($request), get_class($gate));
+                });
             }
 
             // CallerConsent starts from a request without a binding of an earlier decision.
@@ -1232,6 +1229,148 @@ namespace AgentAdmit\Tests {
             [, $ran] = $this->pass($this->gates()[2], $request, null, null);
             $this->assertTrue($ran);
             $this->assertSame(['agentadmit.auth_type', 'agentadmit.caller_class'], $this->agentAttributeNames($request));
+        }
+
+        /** Run $inside while a CallerConsent that granted ag_at_dummy is calling the route. */
+        private function insideConsent(Request $request, \Closure $inside, ?string $scope = null): Response
+        {
+            return $this->gates()[2]->handle($request, function (Request $r) use ($inside): Response {
+                $answer = $inside($r);
+
+                return $answer instanceof Response ? $answer : new JsonResponse(['ok' => true]);
+            }, $scope);
+        }
+
+        public function testAGateInsideCallerConsentDecidesOnItsOwnConsentAnswer(): void
+        {
+            $denied = ['granted' => false, 'source' => 'user'];
+            $cases = [
+                'a denial made in between' => [['consent' => $denied, 'scopes' => []], 403, 'consent_not_granted'],
+                'no verdict' => [['consent' => null], 503, 'consent_unavailable'],
+                'a malformed verdict' => [['consent' => ['granted' => 'yes']], 503, 'consent_unavailable'],
+                'a verdict that is not an object' => [['consent' => 'granted'], 503, 'consent_unavailable'],
+                'a new grant' => [['consent' => ['granted' => true, 'source' => 'newer']], 200, null],
+            ];
+            foreach ($this->agentGates() as $gate) {
+                foreach ($cases as $name => [$extra, $status, $error]) {
+                    $label = get_class($gate) . ' ' . $name;
+                    $seen = null;
+                    $this->resetConfig(['agentadmit.confirm_each_time.summaries.pay' => function (Request $r) use (&$seen) {
+                        $seen = $this->agentAttributeNames($r);
+
+                        return 'Pay invoice 1042';
+                    }]);
+                    Http::swap(new Factory());
+                    $verified = ['presence' => ['verified' => true]];
+                    Http::fakeSequence('*')
+                        ->push($this->active($verified + ['audit_row_id' => 'row_1']), 200)
+                        ->push($this->active($extra + $verified), 200);
+                    $request = $this->agentRequest();
+                    $ran = null;
+                    $published = null;
+
+                    $response = $this->insideConsent($request, function (Request $r) use ($gate, &$ran, &$published): Response {
+                        $response = null;
+                        [$response, $ran] = $this->pass($gate, $r);
+                        $published = $r->attributes->all();
+
+                        return $response;
+                    });
+
+                    $this->assertSame($status, $response->getStatusCode(), $label);
+                    $this->assertSame($status === 200, $ran, $label);
+                    $this->assertCount(2, Http::recorded(), $label);
+                    $this->assertTrue(Http::recorded()[1][0]->data()['consent_first'] ?? null, $label);
+                    unset($published['agentadmit.consent_binding']);
+                    if ($error === null) {
+                        $this->assertSame($extra['consent'], $published['agentadmit.consent'], $label);
+                        $this->assertSame(ConsentClient::CALLER_CLASS_EXTERNAL_AGENT, $published['agentadmit.caller_class'], $label);
+                    } else {
+                        $this->assertSame($error, $this->json($response)['error'], $label);
+                        $this->assertArrayNotHasKey('granted_scopes', $this->json($response), $label);
+                        $this->assertSame([], array_keys($published), $label);
+                    }
+                    if (!$gate instanceof RequirePresence) {
+                        $this->assertSame(['agentadmit.consent_binding'], $seen, $label . ': what the hook read');
+                    }
+                }
+            }
+        }
+
+        public function testEveryPassInsideCallerConsentAsksAgain(): void
+        {
+            $grant = $this->active(['presence' => ['verified' => true]]);
+            foreach ($this->agentGates() as $gate) {
+                // Refused once, tried again by a layer in between, also after
+                // a pass that carried another token or none.
+                foreach (['at once', 'after another token', 'after no token'] as $between) {
+                    $label = get_class($gate) . ' ' . $between;
+                    $this->resetConfig();
+                    Http::swap(new Factory());
+                    $sequence = Http::fakeSequence('*')->push($grant, 200)->push(['consent' => ['granted' => false]] + $grant, 200);
+                    if ($between === 'after another token') {
+                        $sequence->push($grant, 200);
+                    }
+                    $sequence->push(['consent' => ['granted' => false]] + $grant, 200);
+                    $first = $last = null;
+
+                    $this->insideConsent($this->agentRequest(), function (Request $r) use ($gate, $between, &$first, &$last): void {
+                        [$first] = $this->pass($gate, $r, 'write:payments', null);
+                        if ($between === 'after another token') {
+                            $r->headers->set('Authorization', 'Bearer ag_at_other');
+                            [, $ran] = $this->pass($gate, $r, 'write:payments', null);
+                            $this->assertTrue($ran);
+                            $this->assertFalse($r->attributes->has('agentadmit.consent'));
+                            $this->assertArrayNotHasKey('consent_first', Http::recorded()[2][0]->data());
+                        } elseif ($between === 'after no token') {
+                            $r->headers->remove('Authorization');
+                            $this->pass($gate, $r, 'write:payments', null);
+                        }
+                        $r->headers->set('Authorization', 'Bearer ag_at_dummy');
+                        $last = $this->pass($gate, $r, 'write:payments', null);
+                    });
+
+                    $this->assertSame(403, $first->getStatusCode(), $label);
+                    $this->assertSame('consent_not_granted', $this->json($last[0])['error'], $label);
+                    $this->assertFalse($last[1], $label);
+                }
+
+                // Two gates inside one CallerConsent: the second asks too.
+                Http::swap(new Factory());
+                Http::fakeSequence('*')->push($grant, 200)->push($grant, 200)->push(['consent' => ['granted' => false]] + $grant, 200);
+                $response = $this->insideConsent($this->agentRequest(), function (Request $r) use ($gate): Response {
+                    $scope = new RequireScope($this->client());
+                    $next = fn (Request $q) => $scope->handle($q, fn () => new JsonResponse(['ok' => true]), 'write:payments');
+
+                    return $gate instanceof RequirePresence ? $gate->handle($r, $next) : $gate->handle($r, $next, 'write:payments');
+                });
+                $this->assertSame(403, $response->getStatusCode(), get_class($gate));
+                $this->assertCount(3, Http::recorded());
+            }
+        }
+
+        public function testConsentIsAskedForOnlyWhileCallerConsentIsCallingTheRoute(): void
+        {
+            foreach (['returned', 'threw'] as $end) {
+                $this->resetConfig();
+                $this->fakeVerify($this->active());
+                $request = $this->agentRequest();
+                try {
+                    $this->insideConsent($request, function () use ($end): void {
+                        if ($end === 'threw') {
+                            throw new \LogicException('from the route');
+                        }
+                    });
+                } catch (\LogicException) {
+                }
+                $this->assertFalse($request->attributes->has('agentadmit.consent_binding'), $end);
+
+                $this->fakeVerify($this->active(['consent' => ['granted' => false]]));
+                [, $ran] = $this->pass(new RequireScope($this->client()), $request);
+                $this->assertTrue($ran, $end);
+                $this->assertArrayNotHasKey('consent_first', Http::recorded()[0][0]->data());
+                $this->assertFalse($request->attributes->has('agentadmit.consent'));
+            }
         }
 
         public static function bodiesWithoutRawBytes(): array
@@ -1461,12 +1600,16 @@ namespace AgentAdmit\Tests {
 
                 // The Authorization header is replaced while CallerConsent runs.
                 $gate = new CallerConsent($client, new ConsentClient(['api_key' => 'aa_test_dummy', 'app_id' => 'app_test']));
-                [, $ran] = $this->pass($gate, $request);
+                $binding = null;
+                $gate->handle($request, function (Request $r) use (&$binding): JsonResponse {
+                    $binding = $r->attributes->get('agentadmit.consent_binding');
 
-                $this->assertTrue($ran, $who);
+                    return new JsonResponse(['ok' => true]);
+                }, 'write:payments', 'pay');
+
                 $this->assertSame('ag_at_dummy', $client->calls[0][0], $who);
                 $this->assertSame('ag_at_dummy', Http::recorded()[0][0]->data()['token'], $who);
-                $this->assertSame(hash('sha256', 'ag_at_dummy'), $request->attributes->get('agentadmit.consent_binding'), $who);
+                $this->assertSame(hash('sha256', 'ag_at_dummy'), $binding, $who);
 
                 // The next gate reads the replacement: the verdict was not decided for it.
                 $this->resetConfig();

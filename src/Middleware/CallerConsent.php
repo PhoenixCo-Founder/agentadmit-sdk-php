@@ -264,11 +264,15 @@ class CallerConsent
 
         $this->attachAgentAdmitAttributes($request, $result);
         $request->attributes->set('agentadmit.consent', $verdict);
-        // SDK 1.16: the verdict is for the credential that was verified. A
-        // later pass on this request keeps it only when it carries that token.
+        // SDK 1.16: while the route runs, every AgentAdmit middleware further
+        // in that sees the token verified here asks for consent on its own
+        // verify call ({@see clearForAgentPass()}).
         $request->attributes->set(self::consentBindingAttribute(), self::consentBindingFor($token));
-
-        return $this->withOutcomeReport($request, $next, $this->introspection, $result);
+        try {
+            return $this->withOutcomeReport($request, $next, $this->introspection, $result);
+        } finally {
+            $request->attributes->remove(self::consentBindingAttribute());
+        }
     }
 
     /**

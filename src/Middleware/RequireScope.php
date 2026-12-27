@@ -64,9 +64,10 @@ class RequireScope
             // ride along when a summary hook is configured for this route.
             // SDK 1.16: the action money option, the body limit that comes
             // with a summary hook or a money option, and nothing left on the
-            // request from an earlier verification (a CallerConsent verdict
-            // stays only when it was decided for this same token).
-            $this->clearForAgentPass($request, $token);
+            // request from an earlier verification. Inside a CallerConsent
+            // that decided for this same token, consent is asked for first
+            // and decided on this answer, not on the earlier one.
+            $insideConsent = $this->clearForAgentPass($request, $token);
             [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
             $result = $this->verifyAction(
@@ -74,11 +75,15 @@ class RequireScope
                 $token,
                 $scope,
                 $request,
-                false,
+                $insideConsent,
                 $requestDigest,
                 $actionSummary,
                 $actionMoney
             );
+
+            if ($insideConsent && ($refusal = $this->consentRefusal($result)) !== null) {
+                return $refusal;
+            }
 
             if (!$result->hasScope($scope)) {
                 return response()->json([
@@ -90,6 +95,9 @@ class RequireScope
             }
 
             $this->attachAgentAdmitAttributes($request, $result);
+            if ($insideConsent) {
+                $this->attachConsentVerdict($request, $result);
+            }
 
             return $this->withOutcomeReport($request, $next, $this->client, $result);
 
