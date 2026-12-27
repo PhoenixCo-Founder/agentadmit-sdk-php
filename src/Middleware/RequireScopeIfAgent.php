@@ -84,6 +84,9 @@ class RequireScopeIfAgent
             }
 
             if (!$result->hasScope($scope)) {
+                // The route does not run: nothing to report for a shared call.
+                $shared?->settle(null, $outcome);
+
                 return response()->json([
                     'error' => 'insufficient_scope',
                     'required_scope' => $scope,

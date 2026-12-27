@@ -381,6 +381,50 @@ namespace AgentAdmit\Tests {
             }
         }
 
+        public function testADigestASubclassGivesIsSentWhateverTheConsentGateSent(): void
+        {
+            $gates = fn () => [
+                new class($this->client) extends RequireScope {
+                    protected function confirmEachTimeFields(Request $request, ?string $summaryKey = null): array
+                    {
+                        return ['sha256:own', null];
+                    }
+                },
+                new class($this->client) extends RequireScopeIfAgent {
+                    protected function confirmEachTimeFields(Request $request, ?string $summaryKey = null): array
+                    {
+                        return ['sha256:own', null];
+                    }
+                },
+            ];
+            foreach ([0, 1] as $which) {
+                foreach (['none' => null, 'one' => 'pay'] as $label => $summary) {
+                    $this->fresh(['agentadmit.confirm_each_time.summaries.pay' => fn () => 'Pay Alex']);
+                    $gate = $gates()[$which];
+                    $response = $this->run_($this->answer(), $this->consent(self::SCOPE, $summary), function (Request $r, \Closure $next) use ($gate) {
+                        $this->verify['error'] = 'confirmation_required';
+
+                        return $gate->handle($r, $next, self::SCOPE);
+                    });
+                    $this->assertCount(2, $this->verifies, $label);
+                    $this->assertSame('sha256:own', $this->verifies[1]['request_digest']);
+                    $this->assertSame(403, $response->getStatusCode(), 'the answer to that digest decides');
+                }
+            }
+        }
+
+        public function testAnEmptyScopeRefusalOfASharedCallIsNotReported(): void
+        {
+            foreach ([RequireScope::class, RequireScopeIfAgent::class] as $gate) {
+                foreach ([null, 'skip_outcome', 'report_outcome'] as $choice) {
+                    $this->fresh(['agentadmit.outcome_reporting.enabled' => true]);
+                    $this->assertSame(403, $this->run_($this->answer(), $this->consent(), $this->scope('', null, $choice, $gate))->getStatusCode());
+                    $this->assertCount(1, $this->verifies);
+                    $this->assertSame([], $this->outcomes);
+                }
+            }
+        }
+
         public function testAStatusChangedAfterwardsIsNotTheOneReported(): void
         {
             $this->run_($this->answer(503), $this->consent(self::SCOPE, null, 'report_outcome'),

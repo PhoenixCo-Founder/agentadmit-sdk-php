@@ -82,7 +82,8 @@ final class ConsentedCall
      * not: the same client, token, method, address and confirmation header,
      * the same scope or none, and of digest, summary and money each the same
      * or none. A gate that checks the body has to have found the same one,
-     * an empty body, which has no digest, included.
+     * an empty body, which has no digest, included. A digest a gate gives
+     * without that check (a subclass deciding its own fields) counts too.
      *
      * @param array{0: ?string, 1: ?string, 2: ?ActionMoney} $fields
      */
@@ -92,7 +93,7 @@ final class ConsentedCall
             && hash_equals($this->binding, hash('sha256', $token))
             && self::addressOf($request) === $this->address
             && ($scope === null || $scope === '' || $scope === $this->scope)
-            && (!$bodyChecked || $fields[0] === $this->fields[0])
+            && ((!$bodyChecked && $fields[0] === null) || $fields[0] === $this->fields[0])
             && ($fields[1] === null || $fields[1] === $this->fields[1])
             && ($fields[2] === null || $fields[2]->toVerifyFields() === $this->fields[2]?->toVerifyFields());
     }
