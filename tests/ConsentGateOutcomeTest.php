@@ -400,6 +400,36 @@ namespace AgentAdmit\Tests {
             }
         }
 
+        public function testAReporterOutsideTheRetryLeavesTheRowToTheOneInside(): void
+        {
+            $outcome = 'report_outcome';
+            foreach (['answers' => ['row-1 unknown 5xx', 'row-2 executed 2xx'], 'throws' => ['row-2 executed 2xx']] as $first => $expected) {
+                foreach ([false, true] as $reporterBetween) {
+                    $this->fresh();
+                    $attempts = 0;
+                    $retry = function (Request $r, \Closure $next) {
+                        try {
+                            $response = $next($r);
+                        } catch (\RuntimeException) {
+                            return $next($r);
+                        }
+
+                        return $response->getStatusCode() === 503 ? $next($r) : $response;
+                    };
+                    $between = $reporterBetween ? [$this->scope(self::SCOPE, null, $outcome)] : [];
+                    $response = $this->run_(function () use (&$attempts, $first) {
+                        if (++$attempts > 1) {
+                            return new JsonResponse([]);
+                        }
+
+                        return $first === 'throws' ? throw new \RuntimeException('x') : new JsonResponse([], 503);
+                    }, ...[$this->consent(self::SCOPE, null, $outcome), ...$between, $retry, $this->scope(self::SCOPE, null, $outcome)]);
+                    $this->assertSame(200, $response->getStatusCode());
+                    $this->assertSame($expected, $this->outcomes);
+                }
+            }
+        }
+
         public function testAConsentGateInsideAnotherVerifiesForItself(): void
         {
             $this->run_($this->answer(), $this->consent(), $this->consent(), $this->scope());

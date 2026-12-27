@@ -251,13 +251,14 @@ trait ReportsOutcome
         ?string $outcome = null,
         ?ConsentedCall $shared = null
     ): Response {
-        // A shared row is this middleware's to report from here on, also when
-        // the route throws and nothing is reported.
-        $reports = self::reportsOutcome($outcome) && ($shared === null || $shared->claimReport());
+        // On the way out a shared row is the innermost reporting middleware's:
+        // that one saw the answer of this very call. It takes the row also
+        // when the route threw and nothing is reported.
         try {
             $response = $next($request);
         } finally {
             $shared?->end();
+            $reports = self::reportsOutcome($outcome) && ($shared === null || $shared->claimReport());
         }
 
         if ($reports && $response instanceof Response) {
