@@ -56,6 +56,7 @@ namespace AgentAdmit\Tests {
         private array $verify;
         private mixed $group;
         private int $groupStatus;
+        private int $verifyStatus = 200;
         private int $outcomeStatus;
 
         /** What it was asked. */
@@ -104,8 +105,9 @@ namespace AgentAdmit\Tests {
                     return Http::response([], $this->outcomeStatus);
                 }
                 $this->verifies[] = $request->data();
+                $this->assertFalse($options['allow_redirects']);
 
-                return Http::response($this->verify + ['audit_row_id' => 'row-' . count($this->verifies)], 200);
+                return Http::response($this->verify + ['audit_row_id' => 'row-' . count($this->verifies)], $this->verifyStatus);
             });
         }
 
@@ -422,6 +424,22 @@ namespace AgentAdmit\Tests {
                     $this->assertCount(1, $this->verifies);
                     $this->assertSame([], $this->outcomes);
                 }
+            }
+        }
+
+        public function testARedirectIsNoVerifyAnswer(): void
+        {
+            foreach ([301, 302, 303, 307, 308] as $status) {
+                $this->fresh();
+                $this->verifyStatus = $status;
+                $ran = false;
+                $response = $this->run_(function () use (&$ran): Response {
+                    $ran = true;
+
+                    return new JsonResponse([]);
+                }, $this->consent());
+                $this->assertFalse($ran);
+                $this->assertGreaterThanOrEqual(500, $response->getStatusCode());
             }
         }
 

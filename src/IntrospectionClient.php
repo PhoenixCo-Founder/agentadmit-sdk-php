@@ -393,7 +393,10 @@ class IntrospectionClient
 
         for ($attempt = 0; $attempt <= $maxRetries; $attempt++) {
             try {
+                // No redirect is followed: the agent's token goes to no other
+                // address, and no other page answers for it.
                 $response = Http::timeout(5)
+                    ->withoutRedirecting()
                     ->withHeaders([
                         'Authorization' => 'Bearer ' . ($this->config['api_key'] ?? ''),
                         'Content-Type' => 'application/json',
