@@ -280,6 +280,19 @@ namespace AgentAdmit\Tests {
             ]);
         }
 
+        public function testAGrantOfTheLedgerCountsForTheGatesBehind(): void
+        {
+            foreach ([$this->scope(...), fn () => $this->scope(self::SCOPE, null, null, RequireScopeIfAgent::class), fn () => $this->presence()] as $gate) {
+                $this->fresh();
+                $this->verify['consent'] = null;
+                $this->group = ['granted' => true, 'source' => 'ledger'];
+                $request = $this->call();
+                $this->assertSame(200, $this->send($request, $this->answer(), $this->consent(), $gate())->getStatusCode());
+                $this->assertSame($this->group, $request->attributes->get('agentadmit.consent'));
+                $this->assertCount(1, $this->verifies);
+            }
+        }
+
         public function testAPresenceGateStillAsksForPresence(): void
         {
             unset($this->verify['presence']);
@@ -393,7 +406,8 @@ namespace AgentAdmit\Tests {
             $this->assertCount(2, $this->verifies);
             $this->fresh();
             $this->run_($this->answer(), $this->consent(), function (Request $r, \Closure $next) {
-                $this->send($r, $this->answer(), $this->consent('other:x'));
+                $this->verify['consent'] = self::DENIED;
+                $this->assertSame(403, $this->send($r, $this->answer(), $this->consent())->getStatusCode());
 
                 return $next($r);
             }, $this->scope());
@@ -486,7 +500,7 @@ namespace AgentAdmit\Tests {
 
         public function testAnAgentTokenIsSeenHoweverItIsSpaced(): void
         {
-            foreach (['bearer ag_at_one', 'Bearer  ag_at_one', "Bearer \t ag_at_one ", "BEARER\tag_at_one", 'Bearer ag_at_one, x'] as $authorization) {
+            foreach (['bearer ag_at_one', 'Bearer  ag_at_one', "Bearer \t ag_at_one ", "BEARER\tag_at_one", 'Bearer ag_at_one, x', 'Bearer ag_at_one '] as $authorization) {
                 foreach ([$this->consent(...), $this->scope(...), fn () => $this->scope(self::SCOPE, null, null, RequireScopeIfAgent::class),
                     fn () => $this->presence()] as $gate) {
                     $this->fresh();
