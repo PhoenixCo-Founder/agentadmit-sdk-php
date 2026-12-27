@@ -68,16 +68,13 @@ final class ConsentedCall
         return $call !== null && !$call->ended ? $call : null;
     }
 
-    /** Run the route with this call beside its request, and end the call with it. */
+    /** Run the route with this call beside its request; {@see settle()} ends it. */
     public function during(Request $request, \Closure $next): mixed
     {
         self::$running ??= new \WeakMap();
         self::$running[$request] = $this;
-        try {
-            return $next($request);
-        } finally {
-            $this->end();
-        }
+
+        return $next($request);
     }
 
     /**

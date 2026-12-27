@@ -364,6 +364,17 @@ namespace AgentAdmit\Tests {
             }
         }
 
+        public function testAnotherBodyIsAnotherCall(): void
+        {
+            $this->fresh(['agentadmit.confirm_each_time.summaries.pay' => fn () => 'Pay Alex']);
+            $this->run_($this->answer(), $this->consent(self::SCOPE, 'pay'), function (Request $r, \Closure $next) {
+                (new \ReflectionProperty(\Symfony\Component\HttpFoundation\Request::class, 'content'))->setValue($r, 'other');
+
+                return $next($r);
+            }, $this->scope(self::SCOPE, 'pay'));
+            $this->assertCount(2, $this->verifies);
+        }
+
         public function testWhatWasSentIsComparedNotWhatTheRequestHoldsAfterwards(): void
         {
             foreach (['method', 'attestation'] as $change) {
