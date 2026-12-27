@@ -102,7 +102,7 @@ namespace AgentAdmit\Tests {
                     $this->outcomes[] = $row[1] . ' ' . $request->data()['outcome'] . ' ' . $request->data()['status_class'];
                     $this->outcomeOptions = $options;
 
-                    return Http::response([], $this->outcomeStatus);
+                    return Http::response(['outcome_row_id' => 'o1', 'outcome' => $request->data()['outcome']], $this->outcomeStatus);
                 }
                 $this->verifies[] = $request->data();
                 $this->assertFalse($options['allow_redirects']);

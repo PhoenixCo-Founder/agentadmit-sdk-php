@@ -139,7 +139,8 @@ namespace AgentAdmit\Tests {
 
         public function testAnUnreadableReceiptIsAFailedReport(): void
         {
-            foreach (['', '<html>', '{"outcome_row_id":"o', 'null', '"x"'] as $body) {
+            foreach (['', '<html>', '{"outcome_row_id":"o', 'null', '"x"', '[]', '{}', '{"error":"not stored"}',
+                '{"outcome_row_id":"o1"}', '{"outcome_row_id":7,"outcome":"executed"}', '{"outcome":"executed"}', '{"outcome_row_id":"o1","outcome":"failed"}'] as $body) {
                 Http::swap(new Factory());
                 Http::fake(['*' => Http::response($body, 201)]);
                 try {
@@ -157,12 +158,12 @@ namespace AgentAdmit\Tests {
         {
             Http::fake([
                 'http://127.0.0.1:3003/api/v1/audit/audit_123/outcome' =>
-                    Http::response(['id' => 'outcome_123'], 201),
+                    Http::response(['outcome_row_id' => 'outcome_123', 'outcome' => 'executed'], 201),
             ]);
 
             $response = $this->client()->reportOutcome('audit_123', IntrospectionClient::OUTCOME_EXECUTED, '2xx');
 
-            $this->assertSame(['id' => 'outcome_123'], $response);
+            $this->assertSame(['outcome_row_id' => 'outcome_123', 'outcome' => 'executed'], $response);
             $recorded = Http::recorded();
             $this->assertCount(1, $recorded);
             $this->assertSame([
@@ -173,7 +174,7 @@ namespace AgentAdmit\Tests {
 
         public function testReportOutcomeAllowsExplicitUnknownWithNullStatusClass(): void
         {
-            Http::fake(['*' => Http::response(['id' => 'outcome_123'], 201)]);
+            Http::fake(['*' => Http::response(['outcome_row_id' => 'outcome_123', 'outcome' => 'unknown'], 201)]);
 
             $this->client()->reportOutcome('audit_123', IntrospectionClient::OUTCOME_UNKNOWN, null);
 
@@ -194,7 +195,7 @@ namespace AgentAdmit\Tests {
             $GLOBALS['__agentadmit_test_config']['agentadmit.outcome_reporting.enabled'] = true;
             Http::fake([
                 '*/api/v1/verify' => Http::response($this->validPayload(['audit_row_id' => 'audit_123']), 200),
-                '*/api/v1/audit/audit_123/outcome' => Http::response(['id' => 'outcome_123'], 201),
+                '*/api/v1/audit/audit_123/outcome' => Http::response(['outcome_row_id' => 'outcome_123', 'outcome' => 'executed'], 201),
             ]);
 
             $response = $this->handleWithStatus(201);
@@ -213,7 +214,7 @@ namespace AgentAdmit\Tests {
             $GLOBALS['__agentadmit_test_config']['agentadmit.outcome_reporting.enabled'] = true;
             Http::fake([
                 '*/api/v1/verify' => Http::response($this->validPayload(['audit_row_id' => 'audit_123']), 200),
-                '*/api/v1/audit/audit_123/outcome' => Http::response(['id' => 'outcome_123'], 201),
+                '*/api/v1/audit/audit_123/outcome' => Http::response(['outcome_row_id' => 'outcome_123', 'outcome' => 'failed'], 201),
             ]);
 
             $response = $this->handleWithStatus(404);
@@ -244,7 +245,7 @@ namespace AgentAdmit\Tests {
             $GLOBALS['__agentadmit_test_config']['agentadmit.outcome_reporting.enabled'] = true;
             Http::fake([
                 '*/api/v1/verify' => Http::response($this->validPayload(['audit_row_id' => 'audit_123']), 200),
-                '*/api/v1/audit/audit_123/outcome' => Http::response(['id' => 'outcome_123'], 201),
+                '*/api/v1/audit/audit_123/outcome' => Http::response(['outcome_row_id' => 'outcome_123', 'outcome' => 'executed'], 201),
             ]);
 
             $this->expectException(\RuntimeException::class);
