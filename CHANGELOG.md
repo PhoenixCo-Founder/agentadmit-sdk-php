@@ -2,7 +2,7 @@
 
 Versions before 1.16.0 are listed under the repository's tags and releases.
 
-## Unreleased (1.16.0)
+## 1.16.0 (2026-12)
 
 ### Added
 
@@ -21,7 +21,7 @@ Versions before 1.16.0 are listed under the repository's tags and releases.
 - Verify calls, consent checks and outcome reports follow no redirect. A configured address has to be the final one.
 - Each middleware removes the agent attributes an earlier verification left on the request.
 - What the route throws leaves the middlewares as it is; an `AgentAdmitException` of the app's own became an answer about the token.
-- README: the first example uses the consent gate.
+- README: every example of a route that serves a user's data uses the consent gate.
 
 ### Fixed
 

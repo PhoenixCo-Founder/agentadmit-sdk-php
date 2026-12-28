@@ -140,7 +140,7 @@ namespace AgentAdmit\Tests {
         public function testAnUnreadableReceiptIsAFailedReport(): void
         {
             foreach (['', '<html>', '{"outcome_row_id":"o', 'null', '"x"', '[]', '{}', '{"error":"not stored"}',
-                '{"outcome_row_id":"o1"}', '{"outcome_row_id":7,"outcome":"executed"}', '{"outcome":"executed"}', '{"outcome_row_id":"o1","outcome":"failed"}'] as $body) {
+                '{"outcome_row_id":"o1"}', '{"outcome_row_id":"","outcome":"executed"}', '{"outcome_row_id":"  ","outcome":"executed"}', '{"outcome_row_id":7,"outcome":"executed"}', '{"outcome":"executed"}', '{"outcome_row_id":"o1","outcome":"failed"}'] as $body) {
                 Http::swap(new Factory());
                 Http::fake(['*' => Http::response($body, 201)]);
                 try {

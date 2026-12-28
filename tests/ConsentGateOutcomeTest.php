@@ -313,6 +313,14 @@ namespace AgentAdmit\Tests {
             $this->assertSame(['row-2 executed 2xx', 'row-1 executed 2xx'], $this->outcomes);
         }
 
+        public function testARefusalBehindTheReportingGateIsItsFailedCall(): void
+        {
+            $refused = $this->run_($this->answer(), $this->consent(self::SCOPE, null, 'report_outcome'), $this->scope('delete:x', null, 'report_outcome'));
+            $this->assertSame(403, $refused->getStatusCode());
+            $this->assertCount(2, $this->verifies);
+            $this->assertSame(['row-1 failed 4xx'], $this->outcomes);
+        }
+
         public function testAGateWithoutAScopeDoesNotAnswerForOne(): void
         {
             $this->run_($this->answer(), $this->consent(null), $this->scope());
