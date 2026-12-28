@@ -391,8 +391,8 @@ Optionally describe the action for the human. Configure a plain-language summary
 ],
 
 // routes/api.php
-// The consent gate sends the summary and the body digest itself, so it is the one
-// gate. People pass through it: your controller checks their sign-in.
+// The consent gate sends the summary itself, and the body digest when the request
+// has raw bytes (a multipart form has none), so it is the one gate. People pass through it: your controller checks their sign-in.
 Route::middleware('agentadmit.caller_consent:write:payments,pay')->post('/payments', ...);
 ```
 
