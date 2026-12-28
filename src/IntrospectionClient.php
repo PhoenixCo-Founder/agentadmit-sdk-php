@@ -653,7 +653,7 @@ class IntrospectionClient
         $data = $response->json();
         // The hosted service names the row it stored and repeats the outcome.
         $row = is_array($data) ? ($data['outcome_row_id'] ?? null) : null;
-        if (!is_string($row) || trim($row) === '' || ($data['outcome'] ?? null) !== $outcome) {
+        if (!is_string($row) || preg_match('/[^\p{Z}\p{C}]/u', $row) !== 1 || ($data['outcome'] ?? null) !== $outcome) {
             throw new AgentAdmitException('Outcome service returned ' . $status . ' with an unreadable receipt; the report may have been stored', 502);
         }
         return $data;

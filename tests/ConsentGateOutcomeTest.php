@@ -321,6 +321,18 @@ namespace AgentAdmit\Tests {
             $this->assertSame(['row-1 failed 4xx'], $this->outcomes);
         }
 
+        public function testA503BehindTheReportingGateIsUnknown(): void
+        {
+            $this->run_($this->answer(), $this->consent(self::SCOPE, null, 'report_outcome'), function (Request $r, \Closure $next) {
+                unset($this->verify['consent']);
+                $refused = $this->send($r, $next, $this->scope('other:x'));
+                $this->assertSame(503, $refused->getStatusCode());
+
+                return $refused;
+            });
+            $this->assertSame(['row-1 unknown 5xx'], $this->outcomes);
+        }
+
         public function testAGateWithoutAScopeDoesNotAnswerForOne(): void
         {
             $this->run_($this->answer(), $this->consent(null), $this->scope());

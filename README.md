@@ -364,7 +364,7 @@ AGENTADMIT_OUTCOME_REPORTING=true
 
 The report goes out after the route has returned a response and never changes it. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 1.16.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 1.16.0 on differ). Nothing is reported for a person, for in-app AI, or for an exception that leaves the route without a response. A failed report is logged as a warning.
 
-A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report, and none when either of them says `skip_outcome`. When a gate behind the reporting gate verifies for itself and refuses the call, the reporting gate's row is reported as `failed`. On a route where two gates verify for themselves, turn the option on at the last gate only. When a layer between the gates runs the route again, the inner gate verifies each further attempt itself: it reports that attempt only when it has the option on too.
+A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report, and none when either of them says `skip_outcome`. When a gate behind the reporting gate verifies for itself and refuses the call, the reporting gate's row is reported by the status of that refusal: `failed` for a 403, `unknown` for a 503. On a route where two gates verify for themselves, turn the option on at the last gate only. When a layer between the gates runs the route again, the inner gate verifies each further attempt itself: it reports that attempt only when it has the option on too.
 
 Report by hand, and leave the option off, in these cases:
 
@@ -391,8 +391,8 @@ Optionally describe the action for the human. Configure a plain-language summary
 ],
 
 // routes/api.php
-// The consent gate takes the summary and the money itself, so it is the one gate.
-// People pass through it: your controller checks their sign-in.
+// The consent gate sends the summary and the body digest itself, so it is the one
+// gate. People pass through it: your controller checks their sign-in.
 Route::middleware('agentadmit.caller_consent:write:payments,pay')->post('/payments', ...);
 ```
 
