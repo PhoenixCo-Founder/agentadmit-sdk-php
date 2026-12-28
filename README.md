@@ -392,15 +392,15 @@ Optionally describe the action for the human. Configure a plain-language summary
 
 // routes/api.php
 // The consent gate sends the summary itself, and the body digest when the request
-// has raw bytes (a multipart form has none), so it is the one gate. People pass through it: your controller checks their sign-in.
+// has raw bytes (a multipart form usually has none), so it is the one gate. People pass through it: your controller checks their sign-in.
 Route::middleware('agentadmit.caller_consent:write:payments,pay')->post('/payments', ...);
 ```
 
 How a call flows:
 
-1. The agent calls your route. The middleware verifies the token as usual, carrying the exercised scope. With a summary hook configured it also sends a `sha256:` digest of the raw request body (`request_digest`) and the summary (`action_summary`), so the ceremony commits to the exact payload and the words the human sees.
+1. The agent calls your route. The middleware verifies the token as usual, carrying the exercised scope. With a summary hook configured it also sends the summary (`action_summary`) and, when the request has raw body bytes, a `sha256:` digest of them (`request_digest`), so the ceremony commits to the words the human sees and to the exact payload. A multipart form that PHP parsed usually leaves no raw bytes: no digest is sent then, and a change to the body that leaves the summary as it was is not noticed. Take JSON where the exact body matters.
 2. The hosted service refuses the first call with `confirmation_required` and stages a one-time ceremony for exactly that action. Your route returns `403` with a `confirmation` block; the agent gives `confirmation.action_session_url` to the user.
-3. The user confirms on AgentAdmit's hosted page with their passkey. The signature commits to the scope, method, endpoint, request digest, and the summary they saw, and to the amount, currency and payee when your app sends them (next section). Only a user-verified ceremony produces an attestation; the agent cannot complete it.
+3. The user confirms on AgentAdmit's hosted page with their passkey. The signature commits to the scope, method, endpoint, the summary they saw, the request digest when one was sent, and to the amount, currency and payee when your app sends them (next section). Only a user-verified ceremony produces an attestation; the agent cannot complete it.
 4. The agent retries the same request with the header `X-AgentAdmit-Action-Attestation: <action_session_id>`. Every AgentAdmit middleware (including `agentadmit.presence`) forwards it as `action_attestation_id`; the hosted service consumes the attestation once (exact action only) and the call proceeds. The audit row names the confirmation.
 
 The 403 body an agent receives on the first call:
@@ -424,8 +424,8 @@ The 403 body an agent receives on the first call:
 
 Notes:
 
-- The summary is yours. AgentAdmit shows it as the headline of the confirmation page and commits to the text shown; it does not verify the description against the request. A hook that throws or returns an empty value never blocks the call — the summary is simply omitted and the digest still rides along.
-- A confirmation covers exactly one call. A retry with a different body, route, method, or summary is refused again with `attestation_status: "action_mismatch"`.
+- The summary is yours. AgentAdmit shows it as the headline of the confirmation page and commits to the text shown; it does not verify the description against the request. A hook that throws or returns an empty value does not block the call: the summary is omitted, and the digest is still sent when there are raw bytes.
+- A confirmation covers exactly one call. A retry with a different route, method, summary, or (when a digest was sent) body is refused again with `attestation_status: "action_mismatch"`.
 - Custom gates: `IntrospectionClient::verify()` throws `ConfirmationRequiredException` (a `VerificationDeniedException`, so existing fail-closed handlers already return the right 403) exposing `getActionSessionUrl()`, `getActionSessionId()`, `getConfirmation()`, and `getAttestationStatus()`; `getDenialBody()` is the exact 403 body above. Direct callers pass the new optional arguments after `$consentFirst`: `verify($token, $scope, $endpoint, $method, false, $actionAttestationId, $requestDigest, $actionSummary)` — each is trimmed, capped (120 / 128 / 200 chars), and omitted when empty.
 - Strict parsing, fail closed: a `confirmation` block missing any of `action_session_id`, `action_session_url`, `expires_at`, or `scope` as strings degrades to a plain `VerificationDeniedException` 403 with no `confirmation` key. The SDK never relays a half-parsed ceremony to a human.
 - **The user can decline.** If the user taps Decline on the hosted page, the hosted service answers the agent's retry with `confirmation_declined` and holds that answer until `declined.hold_until`; no new ceremony is staged and the user is not notified again. Middlewares return 403 with the strictly typed `declined` block (`action_session_id`, `declined_at`, `hold_until`, `scope`, plus nullable `method`, `endpoint`, `request_digest`, `summary`) and `renewal`; custom gates get `ConfirmationDeclinedException` (a `VerificationDeniedException`) exposing `getDeclined()`, `getActionSessionId()`, `getHoldUntil()`, and `getAttestationStatus()`. Agents should relay the decline to the user and not retry unless the user asks; only the user can lift a decline, and after the hold ends a retry stages a fresh confirmation. A malformed `declined` block degrades to a plain 403 with no `declined` key.
