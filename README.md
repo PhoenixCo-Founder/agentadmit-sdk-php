@@ -153,7 +153,7 @@ What the gate does with an agent's call:
 
 ## Presence Verification (WebAuthn Step-Up)
 
-AgentAdmit can require the human behind a connection to complete a WebAuthn presence ceremony on the consent page. The verify result carries the outcome as an additive `presence` block, and the SDK surfaces it next to the consent verdict:
+The consent page runs a WebAuthn presence ceremony before the token is generated. This step is on by default; the app owner can turn it off, and that change is on the record. The verify result carries the outcome as an additive `presence` block, and the SDK surfaces it next to the consent verdict:
 
 ```php
 $result = $introspectionClient->verify($token);
@@ -170,7 +170,7 @@ Route::middleware(['agentadmit.caller_consent:create:orders', 'agentadmit.presen
     ->post('/orders', [OrderController::class, 'store']);
 ```
 
-`presenceVerified()` is strict: it returns `true` only when the platform reports `verified: true`. Connections minted without a ceremony, malformed blocks, and older servers that omit the block entirely all count as not verified, so guarded routes return a 403 with `error: presence_required`. Unlike consent, absence does not mean allowed: presence fails closed because a missing block means no ceremony was ever proven.
+`presenceVerified()` is strict: it returns `true` only when the platform reports `verified: true`. Connections minted without a ceremony, malformed blocks, and older servers that omit the block entirely all count as not verified, so guarded routes return a 403 with `error: presence_required`. An absent block is never read as a completed ceremony.
 
 ## Declared Purpose
 
@@ -400,7 +400,7 @@ How a call flows:
 
 1. The agent calls your route. The middleware verifies the token as usual, carrying the exercised scope. With a summary hook configured it also sends the summary (`action_summary`) and, when the request has raw body bytes, a `sha256:` digest of them (`request_digest`), so the ceremony commits to the words the human sees and to the exact payload. A multipart form that PHP parsed usually leaves no raw bytes: no digest is sent then, and a change to the body that leaves the summary as it was is not noticed. Take JSON where the exact body matters.
 2. The hosted service refuses the first call with `confirmation_required` and stages a one-time ceremony for exactly that action. Your route returns `403` with a `confirmation` block; the agent gives `confirmation.action_session_url` to the user.
-3. The user confirms on AgentAdmit's hosted page with their passkey. The signature commits to the scope, method, endpoint, the summary they saw, the request digest when one was sent, and to the amount, currency and payee when your app sends them (next section). Only a user-verified ceremony produces an attestation; the agent cannot complete it.
+3. The user confirms on AgentAdmit's hosted page with their passkey. The signature commits to the scope, method, endpoint, the summary they saw, the request digest when one was sent, and to the amount, currency and payee when your app sends them (next section). Only a signature from a passkey already on file for that user produces an attestation; the link alone confirms nothing.
 4. The agent retries the same request with the header `X-AgentAdmit-Action-Attestation: <action_session_id>`. Every AgentAdmit middleware (including `agentadmit.presence`) forwards it as `action_attestation_id`; the hosted service consumes the attestation once (exact action only) and the call proceeds. The audit row names the confirmation.
 
 The 403 body an agent receives on the first call:
@@ -642,16 +642,18 @@ use AgentAdmit\AlertsClient;
 $alerts = new AlertsClient(config('agentadmit'));
 ```
 
-Six alert type constants on `AlertsClient`. 
+Six alert type constants on `AlertsClient`. The hosted service has a seventh, `boundary_deviation` (use that drifts from the connection's own pattern; for review only, no kill switch): set it in the dashboard.
 
 ### Configure
 
 ```php
 $alerts->configureAlerts('app_abc123', AlertsClient::ALERT_TYPE_VOLUME_SPIKE, [
-    'enabled' => true, 'threshold_value' => 100, 'threshold_window_minutes' => 5,
-    'kill_switch_enabled' => true,
+    'enabled' => true, 'threshold_value' => 3, 'threshold_window_minutes' => 60,
+    'kill_switch_enabled' => true, 'kill_switch_threshold_value' => 10,
 ]);
 ```
+
+For `volume_spike` the two thresholds are multiples of the connection's own average over the last 7 days: 3 alerts at three times the average, 10 revokes at ten times. A kill switch without `kill_switch_threshold_value` never revokes. With an API key you can only tighten: a value looser than the current one is refused with 403 `weakening_requires_human`. Settings for the whole app take the live key or the dashboard; a test key sets those of one of its test connections (give its connection id).
 
 ### List Events
 
