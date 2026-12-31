@@ -10,7 +10,7 @@ use Illuminate\Support\ServiceProvider;
  * Registers the introspection client, middleware, and config.
  *
  * Installation:
- *   composer require agentadmit/laravel
+ *   composer require agentadmit/agentadmit-sdk
  *
  * Publish config:
  *   php artisan vendor:publish --tag=agentadmit-config

@@ -178,13 +178,11 @@ class IntrospectionClient
      */
     public static function capSummary(string $summary): string
     {
-        $summary = trim($summary);
+        // The trim() characters, skipped by index: trim() would copy the text.
+        $start = strspn($summary, " \n\r\t\v\0");
         $length = strlen($summary);
-        if ($length <= self::MAX_SUMMARY_LENGTH) {
-            return $summary;
-        }
 
-        $end = 0;
+        $end = $start;
         $units = 0;
         while ($end < $length) {
             $lead = ord($summary[$end]);
@@ -196,9 +194,9 @@ class IntrospectionClient
             $end += $bytes;
         }
 
-        $kept = substr($summary, 0, $end);
+        $kept = substr($summary, $start, $end - $start);
         if (preg_match('//u', $kept) !== 1) {
-            $kept = substr($summary, 0, self::MAX_SUMMARY_LENGTH);
+            $kept = substr($summary, $start, self::MAX_SUMMARY_LENGTH);
         }
 
         return rtrim($kept);
@@ -395,7 +393,10 @@ class IntrospectionClient
 
         for ($attempt = 0; $attempt <= $maxRetries; $attempt++) {
             try {
+                // No redirect is followed: the agent's token goes to no other
+                // address, and no other page answers for it.
                 $response = Http::timeout(5)
+                    ->withoutRedirecting()
                     ->withHeaders([
                         'Authorization' => 'Bearer ' . ($this->config['api_key'] ?? ''),
                         'Content-Type' => 'application/json',
@@ -630,6 +631,7 @@ class IntrospectionClient
 
         try {
             $response = Http::timeout(5)
+                ->withoutRedirecting()
                 ->withHeaders([
                     'Authorization' => 'Bearer ' . ($this->config['api_key'] ?? ''),
                     'Content-Type' => 'application/json',
@@ -649,7 +651,12 @@ class IntrospectionClient
         }
 
         $data = $response->json();
-        return is_array($data) ? $data : [];
+        // The hosted service names the row it stored and repeats the outcome.
+        $row = is_array($data) ? ($data['outcome_row_id'] ?? null) : null;
+        if (!is_string($row) || preg_match('/[^\p{Z}\p{C}]/u', $row) !== 1 || ($data['outcome'] ?? null) !== $outcome) {
+            throw new AgentAdmitException('Outcome service returned ' . $status . ' with an unreadable receipt; the report may have been stored', 502);
+        }
+        return $data;
     }
 
     // -------------------------------------------------------------------------

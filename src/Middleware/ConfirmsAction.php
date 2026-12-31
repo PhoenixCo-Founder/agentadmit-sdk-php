@@ -102,11 +102,10 @@ trait ConfirmsAction
             $summary = null;
         }
 
-        if (!is_string($summary) || trim($summary) === '') {
-            return [$digest, null];
-        }
+        // Cut first: the whole text of a hook is not copied to look for blanks.
+        $summary = is_string($summary) ? IntrospectionClient::capSummary($summary) : '';
 
-        return [$digest, IntrospectionClient::capSummary($summary)];
+        return [$digest, $summary === '' ? null : $summary];
     }
 
     /**
@@ -128,7 +127,7 @@ trait ConfirmsAction
     {
         $moneyOption = $this->actionMoneyOption($summaryKey);
         $body = null;
-        if ($moneyOption !== null || $this->actionSummaryHook($summaryKey) !== null) {
+        if ($this->checksActionBody($summaryKey)) {
             $body = $this->boundedActionBody($request, $moneyOption !== null);
         }
 
@@ -159,6 +158,12 @@ trait ConfirmsAction
         }
 
         return [$digest, $summary, $money];
+    }
+
+    /** SDK 1.16: whether this route has a summary hook or a money option, and so a body to digest. */
+    protected function checksActionBody(?string $summaryKey): bool
+    {
+        return $this->actionMoneyOption($summaryKey) !== null || $this->actionSummaryHook($summaryKey) !== null;
     }
 
     /**
@@ -225,6 +230,10 @@ trait ConfirmsAction
      * form fields): PHP parses a multipart form itself and leaves no raw
      * bytes, so there would be money without a digest of the payload.
      *
+     * The stream is read this once, also one the app gave the request itself:
+     * the request then holds the bytes read, so the hooks and the handler get the payload
+     * the digest covers whatever another read of that stream would give.
+     *
      * @throws RequestBodyException
      */
     protected function boundedActionBody(Request $request, bool $moneyRoute): string
@@ -241,11 +250,15 @@ trait ConfirmsAction
 
         $body = null;
         try {
-            // Not closed here: when the app gave the request a stream of its
-            // own, this is that same stream and the handler reads it next.
+            // Not closed here: a stream of the app's own is the app's to close.
             $stream = $request->getContent(true);
             if (is_resource($stream)) {
                 $body = self::readStreamUpTo($stream, $max + 1);
+                if (is_string($body) && strlen($body) <= $max) {
+                    (function () use ($body): void {
+                        $this->content = $body;
+                    })->call($request);
+                }
             }
         } catch (\Throwable $e) {
             $body = null;
@@ -267,6 +280,8 @@ trait ConfirmsAction
     /**
      * SDK 1.16: at most $limit bytes of the stream, read until its end or
      * the limit. Null when a read fails or returns nothing before the end.
+     * Read in PHP's own chunk size: PHP 8.2 reserves the whole length asked
+     * for, which would be the limit on every call.
      *
      * @param resource $stream
      */
@@ -274,7 +289,7 @@ trait ConfirmsAction
     {
         $body = '';
         while (strlen($body) < $limit) {
-            $chunk = stream_get_contents($stream, $limit - strlen($body));
+            $chunk = stream_get_contents($stream, min(8192, $limit - strlen($body)));
             if (!is_string($chunk)) {
                 return null;
             }

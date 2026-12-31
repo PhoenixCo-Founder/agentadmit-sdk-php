@@ -32,12 +32,12 @@ class RequirePresence
         $this->client = $client;
     }
 
-    public function handle(Request $request, Closure $next): Response
+    public function handle(Request $request, Closure $next, ?string $outcome = null): Response
     {
-        $token = $request->bearerToken();
-        $prefix = config('agentadmit.token_prefix_access', 'ag_at_');
+        self::reportsOutcome($outcome);
+        $token = self::agentTokenOf($request);
 
-        if (!$token || !str_starts_with($token, $prefix)) {
+        if ($token === null) {
             $this->clearAgentStateForTokenlessPass($request);
 
             return response()->json([
@@ -56,7 +56,10 @@ class RequirePresence
             // scope_used is omitted - but the request path (query stripped
             // client-side) and method still ride along for the hosted
             // per-call audit log.
-            $result = $this->client->verify(
+            // SDK 1.16: a CallerConsent further out that verified this very
+            // call has the presence block already.
+            $shared = $this->consentedCallFor($request, $this->client, $token, null);
+            $result = $shared?->result ?? $this->client->verify(
                 $token,
                 null,
                 $request->getPathInfo(),
@@ -68,11 +71,14 @@ class RequirePresence
                 $this->actionAttestationId($request)
             );
 
-            if ($insideConsent && ($refusal = $this->consentRefusal($result)) !== null) {
+            if ($shared === null && $insideConsent && ($refusal = $this->consentRefusal($result)) !== null) {
                 return $refusal;
             }
 
             if (!$result->presenceVerified()) {
+                // The route does not run: nothing to report for a shared call.
+                $shared?->settle(null, $outcome);
+
                 return response()->json([
                     'error' => 'presence_required',
                     'error_description' => 'This action requires a connection authorized with human presence verification.',
@@ -81,11 +87,8 @@ class RequirePresence
 
             $this->attachAgentAdmitAttributes($request, $result);
             if ($insideConsent) {
-                $this->attachConsentVerdict($request, $result);
+                $this->attachConsentVerdict($request, $shared?->verdict ?? $result->consent);
             }
-
-            return $this->withOutcomeReport($request, $next, $this->client, $result);
-
         } catch (VerificationDeniedException $e) {
             // SDK 1.10: the hosted service refused this otherwise-active call
             // (active: true + error). Return the typed 403 denial body -
@@ -107,5 +110,8 @@ class RequirePresence
                     : 'Token verification failed. Please try again.',
             ], $e->getStatusCode());
         }
+
+        // Outside the handlers above: what the route throws is the app's own.
+        return $this->withOutcomeReport($request, $next, $this->client, $result, $outcome, $shared);
     }
 }

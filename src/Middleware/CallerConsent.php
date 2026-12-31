@@ -57,7 +57,8 @@ use Symfony\Component\HttpFoundation\Response;
  *       // STRUCTURE of the credential (e.g. an internal service token), never
  *       // a value the caller can set. Defaults to 'human_session'.
  *       'classify_non_agent' => fn ($request) => 'human_session',
- *       // Optional finer-than-class consent group for ledger checks.
+ *       // Optional finer-than-class consent group. Since 1.16 an external
+ *       // agent is checked against it too (one consent check per call).
  *       'scope_group' => null,
  *       // Also gate human sessions against a stored switch. Default false.
  *       'gate_human' => false,
@@ -69,6 +70,22 @@ use Symfony\Component\HttpFoundation\Response;
  *       ->get('/api/records/{owner_id}', ...);
  *   Route::middleware('agentadmit.caller_consent:write:payments,pay')
  *       ->post('/api/records/{owner_id}/pay', ...);
+ *
+ * SDK 1.16: a third parameter decides per route whether the outcome of a
+ * permitted agent call is reported (`report_outcome` or `skip_outcome`); an
+ * empty second one names no summary hook:
+ *   Route::middleware('agentadmit.caller_consent:write:records,,report_outcome')
+ *       ->post('/api/records/{owner_id}', ...);
+ *
+ * SDK 1.16, with a scope or presence middleware behind this one: a call both
+ * see is verified, counted and reported once when the inner one names the
+ * same scope (or none) and sends no summary or money this one did not.
+ *
+ * With a scope_group configured, give a confirm-each-time scope to the
+ * middleware behind this one and leave it out here. The group is asked for
+ * after the verify call, whose answer names the owner, so with both here a
+ * confirmation can be asked for, or spent, on a call the group then refuses
+ * (the refused call never reaches the route).
  */
 class CallerConsent
 {
@@ -77,6 +94,7 @@ class CallerConsent
 
     private IntrospectionClient $introspection;
     private ConsentClient $consent;
+    private static bool $unknownClassLogged = false;
 
     public function __construct(IntrospectionClient $introspection, ConsentClient $consent)
     {
@@ -92,23 +110,34 @@ class CallerConsent
      */
     public function classifyCaller(Request $request): string
     {
-        $token = $request->bearerToken();
-        $prefix = config('agentadmit.token_prefix_access', 'ag_at_');
-
-        if ($token && str_starts_with($token, $prefix)) {
+        if (self::agentTokenOf($request) !== null) {
             return ConsentClient::CALLER_CLASS_EXTERNAL_AGENT;
         }
 
         $classify = config('agentadmit.caller_consent.classify_non_agent');
-        if (is_callable($classify) && $classify($request) === ConsentClient::CALLER_CLASS_IN_APP_AI) {
-            return ConsentClient::CALLER_CLASS_IN_APP_AI;
+        if (is_callable($classify)) {
+            $said = $classify($request);
+            if ($said === ConsentClient::CALLER_CLASS_IN_APP_AI) {
+                return ConsentClient::CALLER_CLASS_IN_APP_AI;
+            }
+            if ($said !== ConsentClient::CALLER_CLASS_HUMAN_SESSION && !self::$unknownClassLogged) {
+                // Once per process. The value may come from a credential, so
+                // it is not printed.
+                self::$unknownClassLogged = true;
+                Log::error('AgentAdmit: classify_non_agent returned neither human_session nor in_app_ai; '
+                    . 'such callers are treated as human sessions');
+            }
         }
 
         return ConsentClient::CALLER_CLASS_HUMAN_SESSION;
     }
 
-    public function handle(Request $request, Closure $next, ?string $scope = null, ?string $summaryKey = null): Response
+    public function handle(Request $request, Closure $next, ?string $scope = null, ?string $summaryKey = null, ?string $outcome = null): Response
     {
+        self::reportsOutcome($outcome);
+        // `agentadmit.caller_consent:,,report_outcome` names no scope.
+        $scope = $scope === '' ? null : $scope;
+
         // SDK 1.16: this middleware decides for every caller class, so it
         // starts from a request that holds nothing of an earlier decision:
         // cleared before classifyCaller() runs the app's classify_non_agent.
@@ -122,7 +151,7 @@ class CallerConsent
         $request->attributes->set('agentadmit.caller_class', $callerClass);
 
         if ($callerClass === ConsentClient::CALLER_CLASS_EXTERNAL_AGENT) {
-            return $this->handleExternalAgent($request, $next, $scope, $summaryKey);
+            return $this->handleExternalAgent($request, $next, $scope, $summaryKey, $outcome);
         }
 
         if ($callerClass === ConsentClient::CALLER_CLASS_IN_APP_AI) {
@@ -160,13 +189,16 @@ class CallerConsent
      * service omits the block when its consent-store read fails (designed
      * degraded mode), so absence is never a grant.
      */
-    private function handleExternalAgent(Request $request, Closure $next, ?string $scope, ?string $summaryKey = null): Response
+    private function handleExternalAgent(Request $request, Closure $next, ?string $scope, ?string $summaryKey, ?string $outcome): Response
     {
         // SDK 1.16: the credential is read once, before any app hook. This
         // value is what is verified and what the verdict is bound to,
         // whatever a hook, an overridden verify() or a ledger client does to
         // the request's Authorization header meanwhile.
-        $token = (string) $request->bearerToken();
+        $token = (string) self::agentTokenOf($request);
+        // A CallerConsent further out has its own verify call; nothing behind
+        // this one goes by that.
+        ConsentedCall::on($request)?->end();
 
         try {
             // SDK 1.11 confirm-each-time: attestation header always, digest
@@ -174,6 +206,7 @@ class CallerConsent
             // SDK 1.16: the action money option and the body limit.
             [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
+            $address = ConsentedCall::addressOf($request);
             // Declare the exact exercised scope in the same hosted round trip.
             // consent_first guarantees a denied caller class cannot learn
             // scope state before this middleware returns its consent 403.
@@ -215,8 +248,13 @@ class CallerConsent
         // Consent first (Patent FIG. 3: the class consent decision precedes
         // scope evaluation). Checking scope first leaked granted-scope state
         // to callers whose class the owner had denied.
+        //
+        // The inline verdict is class-wide. A refusal there stands; a grant
+        // does not speak for a named scope group, so since SDK 1.16 the
+        // Ledger is asked for that group too.
         $verdict = $result->consent;
-        if (!is_array($verdict) || !is_bool($verdict['granted'] ?? null)) {
+        $inline = is_array($verdict) ? ($verdict['granted'] ?? null) : null;
+        if (!is_bool($inline) || ($inline && self::scopeGroup() !== null)) {
             // Absent or malformed verdict: the hosted service omits the block
             // when its consent-store read fails (designed degraded mode).
             // Resolve through the Consent Ledger; never treat absence as a
@@ -226,7 +264,7 @@ class CallerConsent
             if ($owner === '') {
                 return response()->json([
                     'error' => 'consent_unavailable',
-                    'error_description' => 'Introspection carried no consent verdict and no resolvable data owner.',
+                    'error_description' => 'Introspection carried no resolvable data owner for the consent check.',
                 ], 503);
             }
 
@@ -234,8 +272,9 @@ class CallerConsent
                 $verdict = $this->consent->checkConsent(
                     $owner,
                     ConsentClient::CALLER_CLASS_EXTERNAL_AGENT,
-                    config('agentadmit.caller_consent.scope_group')
+                    self::scopeGroup()
                 );
+                self::requireVerdict($verdict);
             } catch (\Throwable $e) {
                 Log::warning('AgentAdmit CallerConsent ledger unavailable: ' . $e->getMessage());
 
@@ -270,15 +309,56 @@ class CallerConsent
         // verify call ({@see clearForAgentPass()}).
         $outer = self::consentBindings($request);
         $request->attributes->set(self::consentBindingAttribute(), [...$outer, self::consentBindingFor($token)]);
+        // A middleware further in that would ask nothing new goes by this
+        // very answer instead ({@see consentedCallFor()}).
+        $call = new ConsentedCall(
+            $this->introspection,
+            $address,
+            $token,
+            $scope,
+            [$requestDigest, $actionSummary, $actionMoney],
+            $result,
+            $verdict
+        );
+        $response = null;
         try {
-            return $this->withOutcomeReport($request, $next, $this->introspection, $result);
+            return $response = $call->during($request, $next);
         } finally {
+            $call->settle($response, $outcome);
             // Back to what a CallerConsent further out had written, if any.
             if ($outer === []) {
                 $request->attributes->remove(self::consentBindingAttribute());
             } else {
                 $request->attributes->set(self::consentBindingAttribute(), $outer);
             }
+            // By the answer of the run this call was verified for, whatever a
+            // layer in between made of it.
+            if ($call->status() !== null && self::reportsSharedOutcome($call->outcomeChoices())) {
+                $this->reportOutcomeAfterResponse($this->introspection, $result, $call->status());
+            }
+        }
+    }
+
+    /** @param array<?string> $choices */
+    private static function reportsSharedOutcome(array $choices): bool
+    {
+        return !in_array('skip_outcome', $choices, true)
+            && (in_array('report_outcome', $choices, true) || self::reportsOutcome(null));
+    }
+
+    /** The configured consent group, or null when none is named. */
+    private static function scopeGroup(): ?string
+    {
+        $group = config('agentadmit.caller_consent.scope_group');
+
+        return is_string($group) && trim($group) !== '' ? $group : null;
+    }
+
+    /** An answer that states no true or false is no answer. */
+    private static function requireVerdict(array $verdict): void
+    {
+        if (!is_bool($verdict['granted'] ?? null)) {
+            throw new AgentAdmitException('The consent check answered without a verdict', 502);
         }
     }
 
@@ -308,8 +388,9 @@ class CallerConsent
             $verdict = $this->consent->checkConsent(
                 $owner,
                 $callerClass,
-                config('agentadmit.caller_consent.scope_group')
+                self::scopeGroup()
             );
+            self::requireVerdict($verdict);
         } catch (\Throwable $e) {
             Log::warning('AgentAdmit CallerConsent ledger unavailable: ' . $e->getMessage());
 

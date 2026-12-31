@@ -48,31 +48,43 @@ namespace AgentAdmit\Tests {
     use Symfony\Component\HttpFoundation\Response;
 
     /**
-     * A body stream that returns its reads from a script; '' is a read that
-     * returns nothing although the stream has not ended.
+     * A body stream that returns its reads from a script per pass (the last
+     * one again after that); '' is a read that returns nothing although the
+     * stream has not ended.
      */
     class PausingStream
     {
-        /** @var array<int, string> */
-        public static array $script = [];
+        /** @var array<int, array<int, string>> */
+        public static array $passes = [];
+        /** Passes in which something was read. */
+        public static int $begun = 0;
         public $context;
         private int $i = 0;
 
+        private function script(): array
+        {
+            return self::$passes[min(max(self::$begun, 1), count(self::$passes)) - 1];
+        }
+
         public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool
         {
-            $this->i = 0;
+            self::$begun = 0;
 
             return true;
         }
 
         public function stream_read(int $count): string
         {
-            return self::$script[$this->i++] ?? '';
+            if ($this->i === 0) {
+                self::$begun++;
+            }
+
+            return $this->script()[$this->i++] ?? '';
         }
 
         public function stream_eof(): bool
         {
-            return $this->i >= count(self::$script);
+            return $this->i >= count($this->script());
         }
 
         public function stream_seek(int $offset, int $whence): bool
@@ -1518,19 +1530,45 @@ namespace AgentAdmit\Tests {
                     return $request;
                 };
 
-                // One read returns nothing before the last chunk: the whole body is read and digested.
-                PausingStream::$script = [$first, '', $rest];
-                [, $ran] = $this->pass(new RequireScope($this->client()), $make());
-                $this->assertTrue($ran, $configKey);
-                $this->assertSame('sha256:' . hash('sha256', self::RAW), Http::recorded()[0][0]->data()['request_digest']);
+                // The hook and the handler read the bytes that were digested, whatever the
+                // stream would give the next time: the rest never comes, other bytes, too many.
+                foreach ([
+                    'in two pieces' => [[$first, $rest]],
+                    'a pause' => [[$first, '', $rest]],
+                    'a pause only later' => [[$first, $rest], [$first, '', $rest]],
+                    'other bytes later' => [[$first, $rest], ['{"amount":"9000.00"}']],
+                    'no end later' => [[$first, $rest], array_fill(0, 3000, str_repeat('x', 8192))],
+                ] as $name => $passes) {
+                    PausingStream::$passes = $passes;
+                    $read = [];
+                    $request = $make();
+                    $this->resetConfig(['agentadmit.confirm_each_time.max_body_bytes' => 4096, $configKey => function (Request $r) use ($value, &$read) {
+                        $read[] = $r->getContent();
 
-                // No progress before the end: unreadable, never a shorter body.
-                PausingStream::$script = [$first, '', '', $rest];
-                [$response, $ran] = $this->pass(new RequireScope($this->client()), $make());
-                $this->assertFalse($ran, $configKey);
-                $this->assertSame($status, $response->getStatusCode());
-                $this->assertSame($code, $this->json($response)['error']);
-                $this->assertCount(0, Http::recorded());
+                        return $value;
+                    }]);
+                    (new RequireScope($this->client()))->handle($request, function (Request $r) use (&$read) {
+                        $read[] = $r->getContent();
+                        $read[] = stream_get_contents($r->getContent(true));
+
+                        return new Response('{}');
+                    }, 'write:payments', 'pay');
+                    $this->assertSame([self::RAW, self::RAW, self::RAW], $read, "$configKey: $name");
+                    $this->assertSame('sha256:' . hash('sha256', self::RAW), Http::recorded()[0][0]->data()['request_digest']);
+                    $this->assertSame(1, PausingStream::$begun, 'the stream is read once');
+                }
+
+                foreach ([
+                    // No progress before the end: unreadable, never a shorter body.
+                    'a pause this read stops at' => [$first, '', '', $rest],
+                ] as $name => $script) {
+                    PausingStream::$passes = [$script];
+                    [$response, $ran] = $this->pass(new RequireScope($this->client()), $make());
+                    $this->assertFalse($ran, "$configKey: $name");
+                    $this->assertSame($status, $response->getStatusCode());
+                    $this->assertSame($code, $this->json($response)['error']);
+                    $this->assertCount(0, Http::recorded());
+                }
             }
         }
 
@@ -1574,7 +1612,11 @@ namespace AgentAdmit\Tests {
 
             // A ninth argument given to verify() is not money: PHP drops it, and nothing is sent as money.
             $this->fakeVerify($this->active());
-            $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST');
+            $this->client()->verify('ag_at_dummy', 'write:payments', '/p', 'POST', false, null, null, null, ['amount' => '50.00', 'currency' => 'USD']);
+            $this->assertSame(
+                ['endpoint', 'method', 'scope_used', 'token'],
+                collect(Http::recorded()[0][0]->data())->keys()->sort()->values()->all()
+            );
             $this->assertSame(8, (new \ReflectionMethod(IntrospectionClient::class, 'verify'))->getNumberOfParameters());
         }
 
@@ -1616,17 +1658,47 @@ namespace AgentAdmit\Tests {
             $this->assertSame(str_repeat('a', 200), IntrospectionClient::capSummary(str_repeat('a', 250) . "\xC3"));
         }
 
+        public function testABlankSummaryIsNoneAndARefusedBodyStaysWhole(): void
+        {
+            $fields = new \ReflectionMethod(RequireScope::class, 'confirmEachTimeFields');
+            foreach (['', " \n\t ", 7, null] as $blank) {
+                $this->resetConfig(['agentadmit.confirm_each_time.summaries.pay' => fn () => $blank]);
+                $this->assertNull($fields->invoke(new RequireScope($this->client()), $this->agentRequest(), 'pay')[1]);
+            }
+
+            $this->resetConfig([
+                'agentadmit.confirm_each_time.max_body_bytes' => 10,
+                'agentadmit.confirm_each_time.summaries.pay' => fn () => 'Pay',
+            ]);
+            $this->fakeVerify($this->active());
+            $request = $this->agentRequest();
+            [$response, $ran] = $this->pass(new RequireScope($this->client()), $request);
+            $this->assertSame([413, false], [$response->getStatusCode(), $ran]);
+            $this->assertSame(self::RAW, $request->getContent());
+        }
+
         public function testASummaryOfSeveralMegabytesCostsNoMoreThanAShortOne(): void
         {
-            foreach ([str_repeat('a', 9 * 1024 * 1024), str_repeat('é', 3 * 1024 * 1024)] as $big) {
+            foreach ([str_repeat('a', 9 * 1024 * 1024), str_repeat('é', 3 * 1024 * 1024), ' ' . str_repeat('a', 9 * 1024 * 1024) . ' '] as $big) {
                 memory_reset_peak_usage();
                 $before = memory_get_usage();
 
                 $cut = IntrospectionClient::capSummary($big);
 
-                // One copy of the text at most (none is made here); never a value per character.
-                $this->assertLessThan(strlen($big) + 1024 * 1024, memory_get_peak_usage() - $before);
-                $this->assertSame(200, strlen($cut) / ($big[0] === 'a' ? 1 : 2));
+                // No copy of the text and no value per character.
+                $this->assertLessThan(1024 * 1024, memory_get_peak_usage() - $before);
+                $this->assertSame(200, mb_strlen($cut, 'UTF-8'));
+
+                // Through a gate's summary hook as well.
+                $this->resetConfig(['agentadmit.confirm_each_time.summaries.pay' => fn () => $big]);
+                $this->fakeVerify($this->active());
+                $gate = new RequireScope($this->client());
+                $request = $this->agentRequest();
+                memory_reset_peak_usage();
+                $before = memory_get_usage();
+                [, $ran] = $this->pass($gate, $request);
+                $this->assertTrue($ran);
+                $this->assertLessThan(2 * 1024 * 1024, memory_get_peak_usage() - $before);
             }
         }
 

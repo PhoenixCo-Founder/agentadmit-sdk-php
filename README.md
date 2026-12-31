@@ -23,12 +23,49 @@ AGENTADMIT_APP_ID=app_yourappid
 AGENTADMIT_API_KEY=aa_test_yourkey
 ```
 
-Add scope enforcement to any route:
+Put the consent gate on every route an agent may call:
 
 ```php
 // routes/api.php
-Route::middleware('agentadmit.scope:read:orders')->get('/orders', [OrderController::class, 'index']);
+// Agents: the data owner's consent for external agents, then the scope.
+// People: passed through, so the controller asks your own sign-in.
+// Keep these routes out of an "auth" group: it would refuse the agent's token.
+Route::middleware('agentadmit.caller_consent:read:orders')
+    ->get('/orders', [OrderController::class, 'index']);
+
+// A route that changes something: also report how an agent's call ended.
+Route::middleware('agentadmit.caller_consent:create:orders,,report_outcome')
+    ->post('/orders', [OrderController::class, 'store']);
+
+// app/Http/Controllers/OrderController.php
+class OrderController extends Controller
+{
+    public function index(Request $request)
+    {
+        return response()->json(['orders' => Order::where('user_id', $this->ownerId($request))->get()]);
+    }
+
+    public function store(Request $request)
+    {
+        $data = $request->validate(['item' => 'required|string']);
+
+        return response()->json(Order::create($data + ['user_id' => $this->ownerId($request)]), 201);
+    }
+
+    // Whose records: the user in the agent's token, or your own signed-in user.
+    private function ownerId(Request $request): string|int
+    {
+        $userId = $request->attributes->get('agentadmit.auth_type') === 'agent'
+            ? $request->attributes->get('agentadmit.user_id')
+            : $request->user()?->id; // name your guard here if it is not the default
+        abort_unless($userId, 401);
+
+        return $userId;
+    }
+}
 ```
+
+`agentadmit.caller_consent` is the gate for a route an agent may call. `agentadmit.scope` and `agentadmit.scope_if_agent` check the scope only: they do not read whether the data owner allows external agents, so do not use one of them alone on a route that serves a user's data. The gate does not sign people in; your controller does. Its parameters are the scope, a confirm-each-time summary key (left empty above), and since 1.16.0 the outcome choice for the route (see [Outcome reporting](#outcome-reporting)).
 
 Your app now supports AI agent connections with:
 - Scoped access control (you define the scopes)
@@ -45,7 +82,7 @@ Your app now supports AI agent connections with:
 4. Agent exchanges the token for scoped API access
 5. User revokes anytime
 
-The token goes to the human, not the agent. No automated delivery = no prompt injection surface.
+The token is shown to the user, who gives it to the agent. It does not travel through an automated channel such as a redirect or a webhook, where an injected prompt could intercept it.
 
 ## Important
 
@@ -70,7 +107,7 @@ if (!$result->consentGranted()) {
 }
 ```
 
-`consentGranted()` fails closed when the verdict is absent (the hosted service omits it while its consent store is unreadable). To keep serving during that degraded mode, resolve an absent verdict authoritatively with `ConsentClient::checkConsent($result->userId, 'external_agent')` — the `CallerConsent` middleware does this for you.
+`consentGranted()` fails closed when the verdict is absent (the hosted service leaves it out when it could not read the consent state). Ask `ConsentClient::checkConsent($result->userId, 'external_agent')` then; the `CallerConsent` middleware does this for you.
 
 **Human sessions and in-app AI** never hold AgentAdmit tokens, so ask directly:
 
@@ -103,7 +140,16 @@ Route::middleware('agentadmit.caller_consent:read:records')
 // Downstream: $request->attributes->get('agentadmit.caller_class' / 'agentadmit.consent')
 ```
 
-External agents are checked via hosted introspection (consent verdict plus scope); in-app AI via the Consent Ledger (fail closed); the human path defers to your own permission model unless `caller_consent.gate_human` is true. It is a consent gate, not an authenticator, so register it after your own authentication.
+In-app AI goes through the Consent Ledger and is refused when that gives no clear answer; the human path defers to your own permission model unless `caller_consent.gate_human` is true. For an agent the data owner is the user in its token (`agentadmit.user_id`), not the id in the address: check in your controller that the two agree. It is a consent gate, not an authenticator, so register it after your own authentication.
+
+What the gate does with an agent's call:
+
+- **Consent first, then scope.** When the data owner has switched external agents off, the agent gets 403 `consent_not_granted` and learns nothing about scopes. When the verify answer carries no clear verdict, the Consent Ledger is asked; when that gives no clear answer either, the call is refused with 503 `consent_unavailable`.
+- **One verify call.** Since 1.16.0, an `agentadmit.scope`, `agentadmit.scope_if_agent` or `agentadmit.presence` middleware behind this gate on the same route uses its answer when it would ask the hosted service nothing new. It verifies again when it enforces another scope, or a scope this gate did not name, or when it sends a summary, a body digest or money the gate did not send. Each successful verify counts toward the daily limit on calls the user set.
+- **Scope groups.** The verdict in a verify answer covers external agents as a whole, not a single group. With `caller_consent.scope_group` set, since 1.16.0 a permitted agent call also asks the Consent Ledger for that group: one more hosted call, counted like any consent check. Earlier versions did not ask when verify had answered, so a group the user had switched off could still be served.
+- **A scope group on a confirm-each-time route.** Give the group to this gate and the scope to a scope gate behind it. The group can only be asked for after the verify call, which names the owner. With both on this gate, the user can be asked to confirm, or a confirmation can be used up, for a call the group then refuses. The refused call never reaches your handler.
+- **Your own classifier.** `classify_non_agent` answers `human_session` or `in_app_ai`, from the credential, never from a value the caller can set. Any other answer is treated as a person's call, and since 1.16.0 logged once as an error, without the value.
+- **An inner gate that verifies for itself.** Such a call asks for consent first again and runs the route only on a grant in that answer; `agentadmit.consent` is then the verdict of that answer. A denial is 403 `consent_not_granted`. An answer without a verdict is 503 `consent_unavailable`, also when the outer gate had settled its own missing verdict through the Consent Ledger.
 
 ## Presence Verification (WebAuthn Step-Up)
 
@@ -120,7 +166,8 @@ Or enforce it per route with the fail-closed middleware:
 
 ```php
 // routes/api.php
-Route::middleware('agentadmit.presence')->post('/orders', [OrderController::class, 'store']);
+Route::middleware(['agentadmit.caller_consent:create:orders', 'agentadmit.presence'])
+    ->post('/orders', [OrderController::class, 'store']);
 ```
 
 `presenceVerified()` is strict: it returns `true` only when the platform reports `verified: true`. Connections minted without a ceremony, malformed blocks, and older servers that omit the block entirely all count as not verified, so guarded routes return a 403 with `error: presence_required`. Unlike consent, absence does not mean allowed: presence fails closed because a missing block means no ceremony was ever proven.
@@ -223,14 +270,14 @@ Honesty ceiling: this is your app's attestation, recorded and provenance-marked.
 
 Every verified call reports what it actually exercised. On each introspection the SDK sends, alongside the token, the scope the middleware enforced for that call (`scope_used`), the request path (`endpoint`), and the HTTP method (`method`), and the hosted service records them in the app's tamper-evident audit log — so an audit row answers "which scope, which endpoint, which method" per call, not just "a token was checked".
 
-The scope middlewares (`agentadmit.scope`, `agentadmit.scope_if_agent`) report all three automatically — the middleware parameter is the enforced scope:
+The consent gate and the scope middlewares (`agentadmit.scope`, `agentadmit.scope_if_agent`) report all three automatically — the middleware parameter is the enforced scope:
 
 ```php
-Route::middleware('agentadmit.scope:read:orders')->get('/orders', ...);
-// verify body: {token, scope_used: "read:orders", endpoint: "/orders", method: "GET"}
+Route::middleware('agentadmit.caller_consent:read:orders')->get('/orders', ...);
+// verify body: {token, scope_used: "read:orders", endpoint: "/orders", method: "GET", consent_first: true}
 ```
 
-`agentadmit.presence` reports endpoint and method only. `agentadmit.caller_consent:<scope>` reports all three and sets the hosted consent-first guard automatically, so denied caller classes receive no scope-state disclosure. Direct client calls send whatever you provide — every telemetry argument is optional and the signature stays backward-compatible:
+`agentadmit.presence` reports endpoint and method only. `agentadmit.caller_consent:<scope>` also sets the hosted consent-first guard automatically, so denied caller classes receive no scope-state disclosure. Direct client calls send whatever you provide — every telemetry argument is optional and the signature stays backward-compatible:
 
 ```php
 $result = $introspectionClient->verify($token, 'read:orders', $request->getPathInfo(), $request->method());
@@ -267,11 +314,26 @@ As of 1.10.0 the SDK also treats an `active: true` introspection response that c
 After your app handles a verified request, you can append the observed downstream outcome to the AgentAdmit audit trail:
 
 ```php
-$client->reportOutcome(
-    $result->auditRowId,
-    'executed', // executed, failed, or unknown
-    '2xx',      // optional status class: 1xx, 2xx, 3xx, 4xx, 5xx, or null
-);
+use AgentAdmit\AgentAdmitException;
+use AgentAdmit\IntrospectionClient;
+use Illuminate\Support\Facades\Log;
+
+// Behind a middleware; after a verify call of your own it is $result->auditRowId.
+// null for a person's call, and when the hosted service named no row.
+$auditRowId = $request->attributes->get('agentadmit.audit_row_id');
+
+if (is_string($auditRowId) && trim($auditRowId) !== '') {
+    try {
+        app(IntrospectionClient::class)->reportOutcome(
+            $auditRowId,
+            'executed', // executed, failed, or unknown
+            '2xx',      // optional status class: 1xx, 2xx, 3xx, 4xx, 5xx, or null
+        );
+    } catch (AgentAdmitException $e) {
+        // A failed report must not change the answer your app gives.
+        Log::warning('Outcome report failed: ' . $e->getMessage());
+    }
+}
 ```
 
 This posts to `POST {api_url}/api/v1/audit/{row}/outcome` with:
@@ -280,15 +342,37 @@ This posts to `POST {api_url}/api/v1/audit/{row}/outcome` with:
 {"outcome":"executed","status_class":"2xx"}
 ```
 
-`executed` means your app observed the downstream operation complete. `failed` means your app observed a downstream failure. `unknown` is never inferred by the middleware; use it only in explicit custom code when your app cannot tell whether the operation completed.
+Report the calls that change something: a payment, a write, a delete. A read needs no report. The report says what your app says happened; it is not proof that the action happened.
 
-Laravel middleware can report automatically after the route returns:
+- `executed`: the change is stored.
+- `failed`: the change did not happen.
+- `unknown`: your app cannot tell, for example because a service you called did not answer in time.
+
+**Let the SDK report.** Off unless you ask for it. Since 1.16.0 each route chooses with the middleware's last parameter, `report_outcome` or `skip_outcome`; an empty parameter names no summary key (`agentadmit.presence` has this one parameter only: `agentadmit.presence:report_outcome`):
+
+```php
+Route::middleware('agentadmit.caller_consent:create:orders,,report_outcome')->post('/orders', ...);
+Route::middleware('agentadmit.caller_consent:delete:orders,,report_outcome')->delete('/orders/{id}', ...);
+Route::middleware('agentadmit.caller_consent:read:orders,,skip_outcome')->get('/orders', ...);
+```
+
+A route that does not choose goes by the app-wide switch, which is off by default and covers every guarded route, reads included:
 
 ```env
 AGENTADMIT_OUTCOME_REPORTING=true
 ```
 
-With that opt-in enabled, `agentadmit.scope`, `agentadmit.scope_if_agent`, `agentadmit.presence`, and the external-agent path of `agentadmit.caller_consent` report only after `$next($request)` returns a Symfony/Laravel response and the verify result contains `audit_row_id`. HTTP status `<400` maps to `executed`; status `>=400` maps to `failed`; `status_class` is reported as `1xx` through `5xx`. Aborted requests, exceptions before a response, missing responses, and older verify responses without `audit_row_id` are not reported. If the outcome report itself fails, the SDK logs a warning and returns your app's original response unchanged.
+The report goes out after the route has returned a response and never changes it. By the HTTP status: below 400 is `executed`, 400 to 499 is `failed`, and since 1.16.0 500 to 599 is `unknown`, because a server error does not say whether the change was stored (before, it was `failed`, so rows written from 1.16.0 on differ). Nothing is reported for a person, for in-app AI, or for an exception that leaves the route without a response. A failed report is logged as a warning.
+
+A report belongs to one verify call. A gate reports nothing for a call it refuses itself. Gates that share a verify call (see [Consent Ledger](#consent-ledger-caller-identity-consent)) send one report, and none when either of them says `skip_outcome`. When a gate behind the reporting gate verifies for itself and refuses the call, the reporting gate's row is reported by the status of that refusal: `failed` for a 403, `unknown` for a 503. On a route where two gates verify for themselves, turn the option on at the last gate only. When a layer between the gates runs the route again, the inner gate verifies each further attempt itself: it reports that attempt only when it has the option on too.
+
+Report by hand, and leave the option off, in these cases:
+
+- **Queued and slow work.** If the route only accepts the job, answer the agent "accepted" and keep the audit row id with the job. Report when the job ends. Never report `executed` for work that is only queued: the first report stands, and a different one for the same call is refused with 409.
+- **A route that can fail after its write is stored.** The option can only say `unknown` for a server error. Your app may know that the change is stored: then report `executed` yourself.
+- **A gate of your own.** If your code calls `IntrospectionClient::verify` itself, report with `$result->auditRowId`.
+
+`reportOutcome` throws when the report fails, so catch it as above: an uncaught one would turn a stored change into an error answer. Since 1.16.0 a report also fails when the hosted service answers with a success status but does not name the stored row: the report may have been stored then. Sending the same outcome and status class again is safe, because it returns the row that is already there. The SDK sends a report once and does not retry it.
 
 ## Confirm Each Time (Exercise-Time Human Confirmation)
 
@@ -307,14 +391,16 @@ Optionally describe the action for the human. Configure a plain-language summary
 ],
 
 // routes/api.php
-Route::middleware('agentadmit.scope:write:payments,pay')->post('/payments', ...);
+// The consent gate sends the summary itself, and the body digest when the request
+// has raw bytes (a multipart form usually has none), so it is the one gate. People pass through it: your controller checks their sign-in.
+Route::middleware('agentadmit.caller_consent:write:payments,pay')->post('/payments', ...);
 ```
 
 How a call flows:
 
-1. The agent calls your route. The middleware verifies the token as usual, carrying the exercised scope. With a summary hook configured it also sends a `sha256:` digest of the raw request body (`request_digest`) and the summary (`action_summary`), so the ceremony commits to the exact payload and the words the human sees.
+1. The agent calls your route. The middleware verifies the token as usual, carrying the exercised scope. With a summary hook configured it also sends the summary (`action_summary`) and, when the request has raw body bytes, a `sha256:` digest of them (`request_digest`), so the ceremony commits to the words the human sees and to the exact payload. A multipart form that PHP parsed usually leaves no raw bytes: no digest is sent then, and a change to the body that leaves the summary as it was is not noticed. Take JSON where the exact body matters.
 2. The hosted service refuses the first call with `confirmation_required` and stages a one-time ceremony for exactly that action. Your route returns `403` with a `confirmation` block; the agent gives `confirmation.action_session_url` to the user.
-3. The user confirms on AgentAdmit's hosted page with their passkey. The signature commits to the scope, method, endpoint, request digest, and the summary they saw, and to the amount, currency and payee when your app sends them (next section). Only a user-verified ceremony produces an attestation; the agent cannot complete it.
+3. The user confirms on AgentAdmit's hosted page with their passkey. The signature commits to the scope, method, endpoint, the summary they saw, the request digest when one was sent, and to the amount, currency and payee when your app sends them (next section). Only a user-verified ceremony produces an attestation; the agent cannot complete it.
 4. The agent retries the same request with the header `X-AgentAdmit-Action-Attestation: <action_session_id>`. Every AgentAdmit middleware (including `agentadmit.presence`) forwards it as `action_attestation_id`; the hosted service consumes the attestation once (exact action only) and the call proceeds. The audit row names the confirmation.
 
 The 403 body an agent receives on the first call:
@@ -338,8 +424,8 @@ The 403 body an agent receives on the first call:
 
 Notes:
 
-- The summary is yours. AgentAdmit shows it as the headline of the confirmation page and commits to the text shown; it does not verify the description against the request. A hook that throws or returns an empty value never blocks the call — the summary is simply omitted and the digest still rides along.
-- A confirmation covers exactly one call. A retry with a different body, route, method, or summary is refused again with `attestation_status: "action_mismatch"`.
+- The summary is yours. AgentAdmit shows it as the headline of the confirmation page and commits to the text shown; it does not verify the description against the request. A hook that throws or returns an empty value does not block the call: the summary is omitted, and the digest is still sent when there are raw bytes.
+- A confirmation covers exactly one call. A retry with a different route, method, summary, or (when a digest was sent) body is refused again with `attestation_status: "action_mismatch"`.
 - Custom gates: `IntrospectionClient::verify()` throws `ConfirmationRequiredException` (a `VerificationDeniedException`, so existing fail-closed handlers already return the right 403) exposing `getActionSessionUrl()`, `getActionSessionId()`, `getConfirmation()`, and `getAttestationStatus()`; `getDenialBody()` is the exact 403 body above. Direct callers pass the new optional arguments after `$consentFirst`: `verify($token, $scope, $endpoint, $method, false, $actionAttestationId, $requestDigest, $actionSummary)` — each is trimmed, capped (120 / 128 / 200 chars), and omitted when empty.
 - Strict parsing, fail closed: a `confirmation` block missing any of `action_session_id`, `action_session_url`, `expires_at`, or `scope` as strings degrades to a plain `VerificationDeniedException` 403 with no `confirmation` key. The SDK never relays a half-parsed ceremony to a human.
 - **The user can decline.** If the user taps Decline on the hosted page, the hosted service answers the agent's retry with `confirmation_declined` and holds that answer until `declined.hold_until`; no new ceremony is staged and the user is not notified again. Middlewares return 403 with the strictly typed `declined` block (`action_session_id`, `declined_at`, `hold_until`, `scope`, plus nullable `method`, `endpoint`, `request_digest`, `summary`) and `renewal`; custom gates get `ConfirmationDeclinedException` (a `VerificationDeniedException`) exposing `getDeclined()`, `getActionSessionId()`, `getHoldUntil()`, and `getAttestationStatus()`. Agents should relay the decline to the user and not retry unless the user asks; only the user can lift a decline, and after the hold ends a retry stages a fresh confirmation. A malformed `declined` block degrades to a plain 403 with no `declined` key.
@@ -347,7 +433,7 @@ Notes:
 
 ### Confirm each time: amount, currency and payee
 
-When a confirm-each-time call moves money, give the SDK the amount, its currency and the payee with a money option, next to the summary hook. The SDK sends them as `action_amount`, `action_currency` and `action_payee` on the verify call. The hosted page shows them in a block of their own above your summary, under the caption "Amount and payee as reported by {your app}.", and the amount, currency and payee the person approved are part of what their passkey signs. An option returns `null` for a call that is not a payment, and no money fields are sent for it.
+Since 1.16.0. When a confirm-each-time call moves money, give the SDK the amount, its currency and the payee with a money option, next to the summary hook. The SDK sends them as `action_amount`, `action_currency` and `action_payee` on the verify call. The hosted page shows them in a block of their own above your summary, under the caption "Amount and payee as reported by {your app}.", and the amount, currency and payee the person approved are part of what their passkey signs. An option returns `null` for a call that is not a payment, and no money fields are sent for it.
 
 ```php
 // app/Payments/ConfirmHooks.php
@@ -385,17 +471,19 @@ class ConfirmHooks
 ],
 
 // routes/api.php
-Route::middleware('agentadmit.scope:write:payments,pay')->post('/payments', ...);
+// The consent gate takes the summary and the money itself, so it is the one gate.
+// People pass through it: your controller checks their sign-in.
+Route::middleware('agentadmit.caller_consent:write:payments,pay')->post('/payments', ...);
 ```
 
 The hooks here are static method callables because `php artisan config:cache` writes the configuration out as PHP values, and a closure in a config file cannot be written that way. A closure works when the configuration is not cached, or when you set it at boot (`config(['agentadmit.confirm_each_time.money.pay' => fn ($request) => ...])` in a service provider).
 
 - Each value is a string in one accepted form, and the SDK sends it exactly as you give it: nothing is trimmed, re-cased, rounded or converted. The currency is a capital ISO 4217 code (`USD`, `JPY`, `KWD`); the amount has exactly the currency's number of decimals (`"50.00"` USD, `"5000"` JPY, `"1.250"` KWD) and is greater than zero; the payee is 1 to 140 characters. Leave `payee` out, or give `null`, when there is no payee. The App Owner Guide ("Amount, currency and payee") has the full rules.
-- A value in another form is refused by the hosted service with HTTP 400 `invalid_request` and an `invalid_fields` list. `IntrospectionClient::verifyWithMoney()` throws `ActionFieldsRejectedException` (`getInvalidFields()`, `getDescription()`), and every middleware answers the agent with HTTP 500 `server_error` naming the field: it is your app's value, not the agent's token. The hosted description is on `getDescription()` for your own logs; the answer to the agent and the exception message carry the field names only.
+- A value in another form is refused by the hosted service with HTTP 400 `invalid_request` and an `invalid_fields` list. `IntrospectionClient::verifyWithMoney()` throws `ActionFieldsRejectedException` (`getInvalidFields()`, `getDescription()`), and every middleware answers the agent with HTTP 500 `server_error` naming the field: it is your app's value, not the agent's token. The hosted description is on `getDescription()` for your own logs; the answer to the agent and the exception message carry the field names only. When the values come from the agent's request, check them in a middleware in front of the gate and answer your own 400 there: the gate runs before your controller's validation, so a badly written amount would otherwise end as that 500.
 - Return `null` for an action without money. An option that throws, or that returns anything other than `null`, an `AgentAdmit\ActionMoney`, or an array with `amount` and `currency` as non-empty strings, an optional `payee` string and no other key, fails the call with `ActionMoneyOptionException` (HTTP 500 `server_error` from every middleware), and so does a value that is not valid UTF-8. The call is not sent. Unlike a summary, the money is not left out silently. The answer to the agent is a fixed sentence; what your function threw is on the exception's `getAppError()` and on the `agentadmit.action_money_error` request attribute.
-- A route with a money option also sends the `sha256:` digest of the raw request body, as a route with a summary hook does. The option is called once per call, and the same values go out on every rate-limit retry.
+- A route with a money option also sends the `sha256:` digest of the raw request body, as a route with a summary hook does when the request has raw bytes. The option is called once per call, and the same values go out on every rate-limit retry.
 - Money needs the scope the call exercises (a direct `verifyWithMoney()` call without a scope throws before any request). `agentadmit.scope` and `agentadmit.scope_if_agent` take it as their first parameter; on `agentadmit.caller_consent` the scope parameter is optional, so give it on a route that sends money, or the call is refused with the same HTTP 500.
-- On a route with a summary hook or a money option the SDK reads the request body before the agent's token is checked (its digest goes on the verify call), so on a request that carries an AgentAdmit token it accepts a body of at most `confirm_each_time.max_body_bytes` (default 10 MiB). A larger body, by its `Content-Length` or by its bytes, is refused before the SDK hashes it or calls a hook: HTTP 413 `request_too_large`, and your handler does not run. PHP has received the body by then, and the framework may already hold it in memory, so this bounds what the SDK hashes and hands to your hooks, not memory use and not what your web server accepts. The limit is new in 1.16.0 and applies to summary-only routes too; set `max_body_bytes` higher for an app that takes larger bodies on such routes. A body stream that cannot be read to its end is HTTP 400 `invalid_request` on a summary-only route and HTTP 500 `server_error` on a route with a money option.
+- On a route with a summary hook or a money option the SDK reads the request body before the agent's token is checked (its digest goes on the verify call), so on a request that carries an AgentAdmit token it accepts a body of at most `confirm_each_time.max_body_bytes` (default 10 MiB). A larger body, by its `Content-Length` or by its bytes, is refused before the SDK hashes it or calls a hook: HTTP 413 `request_too_large`, and your handler does not run. PHP has received the body by then, and the framework may already hold it in memory, so this bounds what the SDK hashes and hands to your hooks, not memory use and not what your web server accepts. The limit is new in 1.16.0 and applies to summary-only routes too; set `max_body_bytes` higher for an app that takes larger bodies on such routes. A body stream that cannot be read to its end is HTTP 400 `invalid_request` on a summary-only route and HTTP 500 `server_error` on a route with a money option. A body stream your app gave the request itself is read once, and the request then holds those bytes for your hooks and your handler; when something parses such a stream before the gate, it has to give the same bytes each time.
 - PHP parses a `multipart/form-data` body itself and then leaves no raw bytes to digest. On a route with a money option, a request that had a body but whose raw bytes are empty (a multipart form that PHP parsed is the usual case) is refused with that HTTP 500 and your option is not called: send the payment as JSON or as a URL-encoded form. A multipart request whose raw bytes the request object does hold is digested like any other body. On a summary-only route a request without raw bytes is verified as before 1.16.0, with the summary and without a digest.
 - Direct callers use `verifyWithMoney($token, $money, ...)`: the money (an `ActionMoney` or the same array) is the second argument, and the remaining arguments are those of `verify()` in the same order. The same checks apply before any request. `verify()` keeps its 1.15 signature. If your app extends `IntrospectionClient` and overrides `verify()`, override `verifyWithMoney()` too: a call that carries money does not pass through `verify()`.
 - On the retry, give the same three values: a retry whose values differ is refused with `attestation_status: "action_mismatch"`.
@@ -531,8 +619,8 @@ The AgentAdmit PHP SDK runs server-side and does not interact with app stores or
 - Manages connection lifecycle (issue, exchange, revoke) via the AgentAdmit hosted service
 
 ### What the SDK does NOT do
-- Does not collect end-user PII (such as name, email, or device identifiers) on its own  -  each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (the enforced scope, the request path with the query string stripped client-side, the HTTP method, and a digest of the body when a route has a summary hook or a money option) and the values your app chooses to give it: the action summary text (trimmed and cut to at most 200 UTF-16 code units, the unit the hosted limit is counted in, between characters) and the action money amount, currency and payee (sent unchanged), both of which can name a person
-- Does not perform passive background telemetry or analytics  -  network calls occur only during active token validation
+- Does not collect end-user PII (such as name, email, or device identifiers) on its own  -  each introspection request sends the opaque access token and your API key, plus what the SDK reads from the request (the enforced scope, the request path with the query string stripped client-side, the HTTP method, and a digest of the raw body, if there is one, when a route has a summary hook or a money option) and the values your app chooses to give it: the action summary text (trimmed and cut to at most 200 UTF-16 code units, the unit the hosted limit is counted in, never inside a surrogate pair) and the action money amount, currency and payee (sent unchanged), both of which can name a person
+- Does not perform passive background telemetry or analytics  -  network calls occur only when an agent's token is validated, a consent switch is checked, an outcome is reported, or your own code calls one of the SDK's clients
 - Does not maintain its own persistent storage; connection state and audit logs are held by the AgentAdmit hosted service
 
 ### What the AgentAdmit hosted service records

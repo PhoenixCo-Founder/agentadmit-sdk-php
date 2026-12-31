@@ -34,13 +34,13 @@ class RequireScopeIfAgent
         $this->client = $client;
     }
 
-    public function handle(Request $request, Closure $next, string $scope, ?string $summaryKey = null): Response
+    public function handle(Request $request, Closure $next, string $scope, ?string $summaryKey = null, ?string $outcome = null): Response
     {
-        $token = $request->bearerToken();
-        $prefix = config('agentadmit.token_prefix_access', 'ag_at_');
+        self::reportsOutcome($outcome);
+        $token = self::agentTokenOf($request);
 
         // Not an agent token — pass through
-        if (!$token || !str_starts_with($token, $prefix)) {
+        if ($token === null) {
             // SDK 1.16: this request carries no agent token now, so nothing
             // an earlier agent verification left on it may reach the handler.
             $this->clearAgentStateForTokenlessPass($request);
@@ -60,11 +60,15 @@ class RequireScopeIfAgent
             // with a summary hook or a money option, and nothing left on the
             // request from an earlier verification. Inside a CallerConsent
             // that decided for this same token, consent is asked for first
-            // and decided on this answer, not on the earlier one.
+            // and decided on this answer, not on the earlier one, unless this
+            // pass would ask nothing new: then the earlier answer is the
+            // answer to this very call.
             $insideConsent = $this->clearForAgentPass($request, $token);
             [$requestDigest, $actionSummary, $actionMoney] = $this->confirmEachTimeCall($request, $summaryKey);
 
-            $result = $this->verifyAction(
+            $fields = [$requestDigest, $actionSummary, $actionMoney];
+            $shared = $this->consentedCallFor($request, $this->client, $token, $scope, $fields, $this->checksActionBody($summaryKey));
+            $result = $shared?->result ?? $this->verifyAction(
                 $this->client,
                 $token,
                 $scope,
@@ -75,11 +79,14 @@ class RequireScopeIfAgent
                 $actionMoney
             );
 
-            if ($insideConsent && ($refusal = $this->consentRefusal($result)) !== null) {
+            if ($shared === null && $insideConsent && ($refusal = $this->consentRefusal($result)) !== null) {
                 return $refusal;
             }
 
             if (!$result->hasScope($scope)) {
+                // The route does not run: nothing to report for a shared call.
+                $shared?->settle(null, $outcome);
+
                 return response()->json([
                     'error' => 'insufficient_scope',
                     'required_scope' => $scope,
@@ -90,11 +97,8 @@ class RequireScopeIfAgent
 
             $this->attachAgentAdmitAttributes($request, $result);
             if ($insideConsent) {
-                $this->attachConsentVerdict($request, $result);
+                $this->attachConsentVerdict($request, $shared?->verdict ?? $result->consent);
             }
-
-            return $this->withOutcomeReport($request, $next, $this->client, $result);
-
         } catch (VerificationDeniedException $e) {
             // SDK 1.10: the hosted service refused this otherwise-active call
             // (active: true + error). Return the typed 403 denial body -
@@ -123,5 +127,8 @@ class RequireScopeIfAgent
                     : 'Token verification failed. Please try again.',
             ], $e->getStatusCode());
         }
+
+        // Outside the handlers above: what the route throws is the app's own.
+        return $this->withOutcomeReport($request, $next, $this->client, $result, $outcome, $shared);
     }
 }
