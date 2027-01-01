@@ -237,7 +237,7 @@ class IntrospectionClient
      *  - $actionSummary: the app's plain-language description of THIS action,
      *    shown to the human on the hosted confirmation page and committed into
      *    the signature (cap 200). AgentAdmit does not verify the summary
-     *    against the request; it proves what the human was shown.
+     *    against the request; the signature commits to the text as sent.
      *
      * @param string|null $actionAttestationId Attestation id from the agent's retry header
      * @param string|null $requestDigest       sha256: digest of the raw request body
