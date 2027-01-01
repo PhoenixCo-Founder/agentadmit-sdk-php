@@ -24,8 +24,8 @@ return [
     // require a fresh human confirmation for EVERY call. The action summary is
     // the plain-language description of THIS action shown to the human on the
     // hosted confirmation page and committed into their passkey signature —
-    // AgentAdmit does not verify it against the request, it proves what the
-    // human was shown. Each hook is callable(Illuminate\Http\Request): ?string.
+    // AgentAdmit does not verify it against the request; the signature commits
+    // to the text as sent. Each hook is callable(Illuminate\Http\Request): ?string.
     'confirm_each_time' => [
         // App-wide default hook, used by any AgentAdmit gate that does not
         // name one. Leave null to send no summary.

@@ -22,8 +22,8 @@ use Symfony\Component\HttpFoundation\Response;
  *    retry proves the human confirmed.
  *  - When an action-summary hook is configured for the route, the middleware
  *    also digests the RAW request body (`sha256:<hex>`) and sends the summary,
- *    so the hosted ceremony commits to the exact payload and to the words the
- *    human was shown.
+ *    so the hosted ceremony commits to the exact payload and to the summary as
+ *    it was sent.
  *
  * Configuration (config/agentadmit.php):
  *
